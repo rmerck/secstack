@@ -61,6 +61,7 @@ import collections
 import contextlib
 import datetime as dt
 import errno
+import hashlib
 import itertools
 import json
 import os
@@ -1025,34 +1026,48 @@ def _report(fid, expect, f, out):
 
 
 # ---------------------------------------------------------------- loop detection
-LOOP_ROWS = 60           # newest message rows read per poll (pentagi sends the newest first)
-LOOP_WINDOW = 40         # of those, the terminal results compared with each other
-LOOP_READ_MAX = 4 << 20  # bytes read per poll at most; a larger answer skips the check for that poll
+LOOP_ROWS = 100          # newest message rows read per poll (pentagi sends the newest first)
+LOOP_WINDOW = 40         # terminal results of the current subtask compared with each other
+LOOP_READ_MAX = 4 << 20  # bytes read per poll at most; a longer answer keeps only the rows it holds in full
 LOOP_CONFIRM_MIN = 10    # the repeats must keep up this long: one burst of retries is normal
+LOOP_IDLE_TYPES = ("done", "report")   # rows that mean the subtask is over (refiner/reporter at work)
 
 
 def _loop_key(text):
-    """A terminal result with what changes between identical runs (hex ids, numbers, whitespace) flattened,
-    so the same command giving the same answer again counts as a repeat."""
-    s = re.sub(r"[0-9a-fA-F]{8,}", "H", str(text or ""))
+    """A terminal result with what changes between identical runs (long hex ids, numbers, whitespace)
+    flattened, so the same answer coming back again counts as a repeat. Exit codes are kept (a failing and a
+    passing run differ), and the whole text counts, not a prefix: pages that share a long header still differ.
+    Only the result is compared, not the command: a stuck agent rewords and re-flags the same check every
+    time, so its commands rarely repeat while its answers do."""
+    text = str(text or "")
+    codes = re.findall(r"exit code: (-?\d+)", text)
+    s = re.sub(r"[0-9a-fA-F]{8,}", "H", text)
     s = re.sub(r"\d+", "N", s)
-    return re.sub(r"\s+", " ", s).strip()[:400]
+    s = re.sub(r"\s+", " ", s).strip()
+    return hashlib.sha256((s + "\0" + ",".join(codes)).encode("utf-8", "replace")).hexdigest()
 
 
 def recent_rows(fid):
-    """The flow's newest message rows, or None when the answer is too large to read cheaply."""
+    """The flow's newest message rows. An answer over LOOP_READ_MAX (one huge command output is enough) keeps
+    the rows it holds in full, so the subtask clock and the cap still work; .truncated says rows were dropped."""
     d, _, part = _get_capped(f"/flows/{fid}/msglogs/", {"type": "init", "page": 1, "pageSize": LOOP_ROWS},
                              LOOP_READ_MAX)
-    return None if part is not None else _rows_of(d, "msglogs")
+    if part is None:
+        return Rows(_rows_of(d, "msglogs"))
+    out = Rows(_complete_rows(part, "msglogs")[0])
+    out.truncated = True
+    return out
 
 
 class LoopCheck:
-    """Spots a flow going in circles. An agent stuck on one subtask keeps re-running the same commands and
-    getting the same answers; a working one moves on to new subtasks. The check fires when one subtask has run
-    for at least floor_min minutes and at least half of its last LOOP_WINDOW terminal results have been
-    repeats for LOOP_CONFIRM_MIN minutes running, or
-    when one subtask has run for cap_min minutes whatever it does. floor_min 0 turns the check off.
-    A subtask's age counts from when the watcher first saw it, so a watcher started late errs on the slow side."""
+    """Spots a flow going in circles. An agent stuck on one subtask keeps re-running the same checks and
+    getting the same answers; a working one moves on to new subtasks. The check fires when
+      - one subtask has run at least floor_min minutes, and at least half of ITS last LOOP_WINDOW terminal
+        results have been repeats (see _loop_key) on every poll for LOOP_CONFIRM_MIN minutes, or
+      - one subtask has run cap_min minutes, whatever it does.
+    floor_min 0 turns the check off. A subtask's age counts from when the watcher first saw it, so a watcher
+    started late errs on the slow side. While the newest row has no subtask (planner, refiner, reporter) or
+    says the subtask is done, nothing fires and the repeat streak restarts."""
 
     def __init__(self, floor_min, cap_min):
         self.floor, self.cap = floor_min, max(cap_min, floor_min)
@@ -1061,8 +1076,13 @@ class LoopCheck:
     def check(self, rows, now):
         if not self.floor or not rows:
             return None
-        cur = next((r.get("subtask_id") for r in rows if isinstance(r, dict) and r.get("subtask_id")), None)
-        if cur is None:
+        rows = [r for r in rows if isinstance(r, dict)]
+        if not rows:
+            return None
+        newest = rows[0]
+        cur = newest.get("subtask_id")
+        if not cur or newest.get("type") in LOOP_IDLE_TYPES:
+            self.rep_since = None           # between subtasks: not looping in one, and not judged this poll
             return None
         if cur != self.sub:                 # a new subtask: progress, start its clock
             self.sub, self.since, self.rep_since = cur, now, None
@@ -1070,10 +1090,9 @@ class LoopCheck:
         age = (now - self.since) / 60
         if age >= self.cap:
             return f"subtask {cur} has run {age:.0f} min"
-        if age < self.floor:
-            return None
-        term = [r for r in rows if isinstance(r, dict) and r.get("type") == "terminal"][:LOOP_WINDOW]
-        if len(term) < LOOP_WINDOW:
+        term = [r for r in rows if r.get("type") == "terminal" and r.get("subtask_id") == cur][:LOOP_WINDOW]
+        if age < self.floor or len(term) < LOOP_WINDOW:
+            self.rep_since = None           # too early, or too few of its own results to judge
             return None
         distinct = len({_loop_key(r.get("result")) for r in term})
         if distinct * 2 > len(term):        # mostly new answers: still working, restart the streak
@@ -1196,6 +1215,8 @@ def _loop_poll(fid, loops, loop_stop, say):
     A check that can't read the logs is skipped, never fatal: the watcher's main job is the report."""
     try:
         rows = recent_rows(fid)
+        if getattr(rows, "truncated", False):
+            say(f"loop check: answer over {_size(LOOP_READ_MAX)}, judged on the {len(rows)} rows it held in full")
         why = loops.check(rows, time.time()) if rows is not None else None
     except Exception as e:
         say(f"loop check skipped: {type(e).__name__}")

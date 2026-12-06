@@ -6,6 +6,7 @@ secops-flow and the bridge need `requests` (the host venv has it); without it th
 The pentagi API is a local fake on 127.0.0.1; the mcp package is stubbed. No network, no Docker.
 """
 import contextlib
+import functools
 import importlib.util
 import io
 import json
@@ -1196,18 +1197,26 @@ class TestSecopsFlowSafety(unittest.TestCase):
         """Newest-first message rows for one subtask: one terminal row per result."""
         return [{"subtask_id": sub, "type": "terminal", "result": r} for r in results]
 
+    @staticmethod
+    def distinct(n):
+        """n terminal results that stay distinct after _loop_key's normalising (letters, no digits or hex)."""
+        return [f"answer {chr(103 + i % 20)}{'z' * (i // 20)} " * (i + 1) for i in range(n)]
+
+    def test_loop_fixtures_are_what_they_claim(self):
+        keys = {self.flow._loop_key(r) for r in self.distinct(40)}
+        self.assertEqual(len(keys), 40)
+
     def test_loop_check_fires_on_repeats_that_last(self):
         lc = self.flow.LoopCheck(45, 120)
-        stuck = self.loop_rows(5, ["[no output]\n[exit code: 0]"] * 30 + [f"line {i}" for i in range(10)])
+        stuck = self.loop_rows(5, ["[no output]\n[exit code: 0]"] * 30 + self.distinct(10))
         self.assertIsNone(lc.check(stuck, 0))                      # first sight of subtask 5: its clock starts
         self.assertIsNone(lc.check(stuck, 44 * 60))                # under the 45-minute floor
         self.assertIsNone(lc.check(stuck, 46 * 60))                # repeats start their 10-minute streak
-        why = lc.check(stuck, 57 * 60)
-        self.assertIn("subtask 5 has run 57 min", why)
+        self.assertIn("subtask 5 has run 57 min", lc.check(stuck, 57 * 60))
 
     def test_loop_check_leaves_a_working_flow_alone(self):
         lc = self.flow.LoopCheck(45, 120)
-        fresh = self.loop_rows(5, [f"port {i}/tcp open {chr(97 + i % 26) * (i + 1)}" for i in range(40)])
+        fresh = self.loop_rows(5, self.distinct(40))
         for minute in range(0, 119, 5):
             self.assertIsNone(lc.check(fresh, minute * 60))
         lc.check(self.loop_rows(6, ["same"] * 40), 119 * 60)       # a new subtask is progress: clock restarts
@@ -1215,44 +1224,117 @@ class TestSecopsFlowSafety(unittest.TestCase):
 
     def test_loop_check_streak_restarts_when_answers_change(self):
         lc = self.flow.LoopCheck(45, 120)
-        stuck = self.loop_rows(5, ["same"] * 40)
-        fresh = self.loop_rows(5, [f"answer {chr(97 + i)}" * (i + 1) for i in range(40)])
+        stuck, fresh = self.loop_rows(5, ["same"] * 40), self.loop_rows(5, self.distinct(40))
         lc.check(stuck, 0)
         lc.check(stuck, 50 * 60)
         lc.check(fresh, 55 * 60)                                   # new answers break the streak
         self.assertIsNone(lc.check(stuck, 61 * 60))
         self.assertIsNotNone(lc.check(stuck, 71 * 60))
 
-    def test_loop_check_cap_and_off_switch(self):
+    def test_loop_check_cap_fires_on_a_busy_subtask_and_off_switch_holds(self):
         lc = self.flow.LoopCheck(45, 120)
-        fresh = self.loop_rows(5, [f"x{i}" * 3 for i in range(40)])
+        fresh = self.loop_rows(5, self.distinct(40))
         lc.check(fresh, 0)
+        self.assertIsNone(lc.check(fresh, 119 * 60))
         self.assertIn("has run 120 min", lc.check(fresh, 120 * 60))
         off = self.flow.LoopCheck(0, 120)
         self.assertIsNone(off.check(fresh, 0))
         self.assertIsNone(off.check(self.loop_rows(5, ["same"] * 40), 500 * 60))
-        self.assertEqual(self.flow._loop_key("id 0a1b2c3d4e took 12 ms\n"), self.flow._loop_key("id ffee99887766 took 7 ms"))
 
-    def test_watch_stops_a_looping_flow_then_reports(self):
-        clock, calls = [0.0], []
+    def test_loop_check_judges_only_the_current_subtask(self):
+        # Subtask 5 looped; quiet subtask 6 (one long scan) must not be blamed for 5's rows.
+        lc = self.flow.LoopCheck(45, 120)
+        rows = self.loop_rows(6, self.distinct(3)) + self.loop_rows(5, ["Connection refused"] * 60)
+        for minute in range(0, 119, 5):
+            self.assertIsNone(lc.check(rows, minute * 60))
+
+    def test_loop_check_pauses_between_subtasks(self):
+        lc = self.flow.LoopCheck(45, 120)
+        stuck = self.loop_rows(5, ["same"] * 40)
+        lc.check(stuck, 0)
+        lc.check(stuck, 50 * 60)
+        after = [{"subtask_id": None, "type": "thoughts", "result": "refining the plan"}] + stuck
+        done = [{"subtask_id": 5, "type": "done", "result": "subtask finished"}] + stuck
+        for minute in (61, 121, 130):                              # past the confirm time and the cap
+            self.assertIsNone(lc.check(after, minute * 60))
+            self.assertIsNone(lc.check(done, minute * 60))
+
+    def test_loop_key_keeps_exit_codes_and_whole_text(self):
+        k = self.flow._loop_key
+        self.assertEqual(k("id 0a1b2c3d4e took 12 ms\n"), k("id ffee99887766 took 7 ms"))
+        self.assertNotEqual(k("[no output]\n[exit code: 0]"), k("[no output]\n[exit code: 1]"))
+        head = "<!DOCTYPE html>" + "x" * 500
+        self.assertNotEqual(k(head + "<title>Login</title>"), k(head + "<title>SQL Injection</title>"))
+
+    def test_recent_rows_reads_one_capped_page(self):
+        fake = self.serve_logs({"msglogs": [{"id": n, "type": "terminal", "subtask_id": 5, "text": "r"}
+                                            for n in range(150, 0, -1)]})
+        got = self.flow.recent_rows(7)
+        self.assertEqual(([r["id"] for r in got][:2], len(got), got.truncated), ([150, 149], 100, False))
+        ((key, q),) = fake.calls
+        self.assertEqual((key, q["type"], q["page"], q["pageSize"]), ("msglogs", "init", "1", "100"))
+
+    def test_recent_rows_keeps_whole_rows_of_an_oversized_answer(self):
+        self.serve_logs({"msglogs": [{"id": 3, "type": "terminal", "subtask_id": 5, "text": "a"},
+                                     {"id": 2, "type": "terminal", "subtask_id": 5, "text": 2 ** 20},
+                                     {"id": 1, "type": "terminal", "subtask_id": 5, "text": "c"}]})
+        with mock.patch.object(self.flow, "LOOP_READ_MAX", 2 ** 16):
+            got = self.flow.recent_rows(7)
+        self.assertEqual(([r["id"] for r in got], got.truncated), ([3], True))
+
+    def loop_watch(self, put=None, **kw):
+        """Run the watcher on a flow stuck on subtask 5; returns (rc, log, notes, PUT calls)."""
+        clock, puts = [0.0], []
         stuck = self.loop_rows(5, ["same"] * 40)
 
-        def api(method, path, **kw):
-            calls.append((method, path, kw.get("json")))
-            stopped = any(m == "PUT" for m, _, _ in calls)
-            return {"status": "waiting" if stopped else "running"}
+        def api(method, path, **a):
+            if method == "PUT":
+                puts.append((path, a.get("json")))
+                if put:
+                    raise put
+            return {"status": "waiting" if puts and not put else "running"}
 
         def sleep(s):
             clock[0] += 60
+            if clock[0] > 200 * 60:                       # end the run: pentagi "finishes" after 200 minutes
+                raise KeyboardInterrupt
         done = self.flow.Report(self.t, False, "", 0, 0)
-        rc, log, run, notes = self.watch(down=False, api=api, recent_rows=lambda fid: stuck, msg_total=lambda fid: 3,
-                                         report=lambda fid, expect: done,
-                                         time=types.SimpleNamespace(time=lambda: clock[0], sleep=sleep))
+        try:
+            rc, log, _, notes = self.watch(down=False, api=api, recent_rows=lambda fid: stuck,
+                                           msg_total=lambda fid: 3, report=lambda fid, expect: done,
+                                           time=types.SimpleNamespace(time=lambda: clock[0], sleep=sleep), **kw)
+        except KeyboardInterrupt:
+            rc, log, notes = None, (self.secops / "logs" / "watch-flow7.log").read_text(), None
+        return rc, log, notes, puts
+
+    def test_watch_stops_a_looping_flow_then_reports(self):
+        rc, log, notes, puts = self.loop_watch()
         self.assertEqual(rc, 0)
-        self.assertEqual([c for c in calls if c[0] == "PUT"], [("PUT", "/flows/7", {"action": "stop"})])
+        self.assertEqual(puts, [("/flows/7", {"action": "stop"})])
         self.assertTrue(any("stopped: stuck in a loop" in n for n in notes))
         self.assertIn("loop detected, flow stopped", log)
         self.assertIn("Flow 7 finished; report saved", notes[-1])
+
+    def test_watch_alert_only_never_stops(self):
+        with mock.patch.object(self.flow, "watch", functools.partial(self.flow.watch, loop_stop=False)):
+            rc, log, notes, puts = self.loop_watch()
+        self.assertEqual(puts, [])
+        self.assertEqual(log.count("loop alert sent"), 1)             # once, then the flow keeps being watched
+
+    def test_watch_failed_stop_is_reported_once(self):
+        rc, log, notes, puts = self.loop_watch(put=requests.ConnectionError("x"))
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(log.count("stop failed: ConnectionError"), 1)
+
+    def test_watch_loop_flags_reach_the_watcher(self):
+        cases = [([], (45, 120, True)), (["--loop", "0"], (0, 120, True)),
+                 (["--loop", "30", "--loop-cap", "90", "--loop-alert-only"], (30, 90, False))]
+        for extra, want in cases:
+            with self.subTest(extra=extra), mock.patch.object(sys, "argv", ["secops-flow", "watch", "7"] + extra), \
+                    mock.patch.object(self.flow, "watch", return_value=0) as w, \
+                    mock.patch.object(self.flow.signal, "signal"):
+                self.flow.main()
+            self.assertEqual(w.call_args.args[5:], want)
 
     def test_watch_loop_check_failure_is_not_fatal(self):
         answers = iter([{"status": "running"}] * 3 + [{"status": "finished"}])
