@@ -509,11 +509,17 @@ step_5ire(){
     else
       ok "5ire imported mcp.json on its first launch and keeps its MCP servers in its own database: change them in 5ire > Tools (HexStrike's must go through the token wrapper, or HexStrike answers 401; if you edit it there, use: $cmd hexstrike$roots)"
     fi
+    # Web search came later: an mcp.json imported before it can't have brought it in.
+    grep -q 'searxng-search' "$dir/mcp.json" 2>/dev/null \
+      || pend "To search the web from 5ire, add a server in 5ire > Tools with the command: $cmd web-search$roots (approval: always; entry in $(q "$src"))"
   elif [ -e "$dir/mcp.json" ]; then
     if [ $old_entry -eq 1 ]; then
       warn "5ire's mcp.json runs hexstrike_mcp.py without the API token wrapper (HexStrike refuses it), and 5ire imports it on its first launch"
       pend "Before opening 5ire, replace the hexstrike-ai entry in $(q "$dir/mcp.json") with the one in $(q "$src"): it runs HexStrike through $cmd, which adds its API token"
-    elif grep -q 'pentagi-bridge' "$dir/mcp.json" 2>/dev/null; then ok "5ire mcp.json already lists the secstack servers (5ire imports it on its first launch)"
+    elif grep -q 'searxng-search' "$dir/mcp.json" 2>/dev/null; then ok "5ire mcp.json already lists the secstack servers (5ire imports it on its first launch)"
+    elif grep -q 'pentagi-bridge' "$dir/mcp.json" 2>/dev/null; then
+      ok "5ire mcp.json lists the secstack servers but not web search"
+      pend "Before opening 5ire, replace $(q "$dir/mcp.json") with $(q "$src") (it adds web search), or add it later in 5ire > Tools: $cmd web-search$roots"
     else ok "5ire mcp.json exists; left untouched"; pend "Add or fix HexStrike / Kali docs / pentagi-bridge / web search in 5ire > Tools, one command each: $cmd hexstrike, kali-docs, pentagi-bridge or web-search$roots (names and approval policies: $(q "$src"))"; fi
   elif [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
     # 5ire reads mcp.json only on its very first launch; after that, servers are added in the app.

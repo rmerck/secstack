@@ -35,12 +35,17 @@ URL_MAX = 2000
 CATEGORIES = ("general", "it", "science", "news")
 
 # Runs inside the searxng container (python3 -I: no site or environment paths). Arguments: query, category.
-# No proxy: SearXNG is on the container's own loopback.
+# No proxy (SearXNG is on the container's own loopback) and no redirects: SearXNG answers an external bang
+# ("!!g x") with a redirect, which would make this fetch a page. The alarm ends it inside the container even
+# when the docker client was killed on the Mac (docker exec doesn't pass that on).
 INNER = (
-    "import sys,urllib.parse as p,urllib.request as r\n"
+    "import signal,sys,urllib.parse as p,urllib.request as r\n"
+    f"signal.alarm({TIMEOUT_S - 5})\n"
+    "class N(r.HTTPRedirectHandler):\n"
+    " def redirect_request(s,*a,**k): return None\n"
     "u='http://127.0.0.1:8080/search?'+p.urlencode({'q':sys.argv[1],'categories':sys.argv[2],"
     "'format':'json','safesearch':'0'})\n"
-    "o=r.build_opener(r.ProxyHandler({}))\n"
+    "o=r.build_opener(r.ProxyHandler({}),N())\n"
     f"sys.stdout.buffer.write(o.open(u,timeout={TIMEOUT_S - 10}).read({READ_MAX}+1))\n"
 )
 
@@ -83,7 +88,8 @@ def _search(query, category):
         err = r.stderr.decode("utf-8", "replace")
         if "No such container" in err or "is not running" in err:
             raise RuntimeError("SearXNG isn't running: start it with `secstack pentagi`")
-        raise RuntimeError(f"SearXNG didn't answer (exit {r.returncode}): {_clean(err[-300:], 300)}")
+        # Its own words stay out: an error text could tell the model about hosts it shouldn't learn of.
+        raise RuntimeError(f"SearXNG didn't answer (exit {r.returncode})")
     if len(r.stdout) > READ_MAX:
         raise RuntimeError(f"SearXNG's answer is over {READ_MAX // 2**20} MiB")
     try:
@@ -112,6 +118,9 @@ def web_search(query: str, max_results: int = 8, category: str = "general") -> s
         raise ValueError("query is empty")
     if len(q) > QUERY_MAX or any(unicodedata.category(c) == "Cc" for c in q):
         raise ValueError(f"query must be one line of up to {QUERY_MAX} characters")
+    if any(t.startswith("!") for t in q.split()):
+        # SearXNG reads "!name" as an engine and "!!name" as a jump to another site: plain words only
+        raise ValueError("query can't hold SearXNG bangs (words starting with '!')")
     if category not in CATEGORIES:
         raise ValueError(f"category must be one of: {', '.join(CATEGORIES)}")
     n = max(1, min(RESULTS_MAX, int(max_results)))

@@ -2011,6 +2011,9 @@ class TestWebSearch(unittest.TestCase):
         self.assertEqual(args[:5], ["exec", "searxng", "python3", "-I", "-c"])
         self.assertEqual(args[5], self.mod.INNER)
         self.assertNotIn("os.system", args[5])
+        # no redirects followed, and a deadline inside the container
+        self.assertIn("def redirect_request(s,*a,**k): return None", args[5])
+        self.assertIn("signal.alarm(", args[5])
         self.assertEqual(args[6:], [" ".join(q.split()), "it"])
         urls = [r["url"] for r in out["results"]]
         self.assertEqual(len(urls), 20)                         # at most RESULTS_MAX
@@ -2024,7 +2027,8 @@ class TestWebSearch(unittest.TestCase):
         self.assertIn("untrusted", out["note"])
 
     def test_bad_input_never_reaches_docker(self):
-        for q, kw in (("", {}), ("a" * 401, {}), ("a\x00b", {}), ("ok", {"category": "images"})):
+        for q, kw in (("", {}), ("a" * 401, {}), ("a\x00b", {}), ("ok", {"category": "images"}),
+                      ("!!g lab", {}), ("cve !!", {}), ("x !google y", {})):
             with self.subTest(q=q[:10], kw=kw), self.assertRaises(ValueError):
                 self.mod.web_search(q, **kw)
         self.assertFalse(self.args.exists())
@@ -2033,6 +2037,10 @@ class TestWebSearch(unittest.TestCase):
         self.docker(1, "Error response from daemon: No such container: searxng")
         with self.assertRaisesRegex(RuntimeError, "secstack pentagi"):
             self.mod.web_search("q")
+        self.docker(1, "urlopen error [Errno 111] Connection refused 10.0.0.5")
+        with self.assertRaises(RuntimeError) as cm:
+            self.mod.web_search("q")
+        self.assertNotIn("10.0.0.5", str(cm.exception))
         self.docker(0, "")
         self.answer_with("<html>not json")
         with self.assertRaisesRegex(RuntimeError, "isn't JSON"):
