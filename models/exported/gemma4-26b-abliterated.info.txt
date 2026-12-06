@@ -1,0 +1,30 @@
+  Model
+    architecture        gemma4             
+    parameters          25.8B              
+    context length      262144             
+    embedding length    2816               
+    quantization        Q4_K_M             
+    renderer            gemma4-large       
+    parser              gemma4             
+    template source     renderer_parser    
+
+  Capabilities
+    completion     
+    vision         
+    tools          
+    thinking       
+        levels     false, true    
+        default    true           
+
+  Parameters
+    num_ctx        32768    
+    num_predict    16384    
+    temperature    1        
+    top_k          64       
+    top_p          0.95     
+
+  License
+    Apache License               
+    Version 2.0, January 2004    
+    ...                          
+

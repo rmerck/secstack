@@ -266,7 +266,8 @@
    "rank": 90,
    "provider": "local-gemma26",
    "notes": "48 GB Macs; screenshots, cross-checks",
-   "verified": "2026-11-19, M5 Pro 48 GB: 71.1 t/s, tools 3/3, refusals 0/4"
+   "verified": "2026-11-19, M5 Pro 48 GB: 71.1 t/s, tools 3/3, refusals 0/4",
+   "weights_sha256": "ca5296fe39486f4e9269a6b138f94a85944c1cd38987491bc0ff8ecc281872bf"
   },
   {
    "id": "gemma4-12b",
@@ -306,7 +307,8 @@
    "rank": 0,
    "provider": "",
    "notes": "pentagi memory; 768 dims; served by the second Ollama on :11435",
-   "verified": null
+   "verified": null,
+   "weights_sha256": "970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6"
   }
  ]
 }

@@ -1,0 +1,40 @@
+  Model
+    architecture        qwen35             
+    parameters          27.3B              
+    context length      262144             
+    embedding length    5120               
+    quantization        Q4_K_M             
+    renderer            qwen3.8            
+    parser              qwen3.5            
+    template source     renderer_parser    
+
+  Capabilities
+    completion     
+    vision         
+    tools          
+    thinking       
+        levels     false, low, medium, xhigh    
+        default    medium                       
+
+  Projector
+    architecture        clip       
+    parameters          460.73M    
+    embedding length    1152       
+    dimensions          5120       
+
+  Parameters
+    top_k                20       
+    draft_num_predict    4        
+    num_ctx              32768    
+    presence_penalty     0        
+    temperature          1        
+    top_p                0.95     
+    min_p                0        
+    num_predict          16384    
+    repeat_penalty       1        
+
+  License
+    Apache License               
+    Version 2.0, January 2004    
+    ...                          
+

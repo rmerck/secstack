@@ -1,0 +1,27 @@
+  Model
+    architecture        qwen35moe          
+    parameters          34.7B              
+    context length      262144             
+    embedding length    2048               
+    quantization        Q4_K_S             
+    renderer            qwen3.5            
+    parser              qwen3.5            
+    template source     renderer_parser    
+
+  Capabilities
+    completion     
+    tools          
+    thinking       
+        levels     false, true    
+        default    true           
+
+  Parameters
+    presence_penalty    0        
+    repeat_penalty      1        
+    temperature         0.7      
+    top_k               20       
+    top_p               0.8      
+    min_p               0        
+    num_ctx             32768    
+    num_predict         16384    
+
