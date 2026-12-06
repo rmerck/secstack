@@ -598,7 +598,8 @@ class TestSecopsFlowSafety(unittest.TestCase):
     # ------------------------------------------------------------ screenshots
     def serve_shots(self, listing, files):
         """pentagi's screenshot endpoints: the list (listing, as is) and /<id>/file (files[id], bytes)."""
-        calls = []
+        calls, queries = [], []
+        self.shot_queries = queries
 
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -607,6 +608,8 @@ class TestSecopsFlowSafety(unittest.TestCase):
             def do_GET(self):
                 path = self.path.split("?")[0].rstrip("/")
                 calls.append(path)
+                if path.endswith("/screenshots"):
+                    queries.append(self.path)
                 if path.endswith("/screenshots"):
                     body = json.dumps({"status": "success", "data": listing}).encode()
                 else:
@@ -647,6 +650,10 @@ class TestSecopsFlowSafety(unittest.TestCase):
         self.assertEqual((dest / "shot-000009.png").read_bytes(), self.PNG)
         self.assertEqual(stat.S_IMODE((dest / "shot-000009.png").stat().st_mode), 0o600)
         self.assertEqual([c.rsplit("/", 2)[-2] for c in calls[1:]], ["3", "5", "6", "7", "9"])
+        # pentagi lists newest first unless asked: the oldest are asked for
+        from urllib.parse import parse_qs, urlsplit
+        q = parse_qs(urlsplit(self.shot_queries[0]).query)
+        self.assertEqual(json.loads(q["sort[]"][0]), {"prop": "id", "order": "ascending"})
         joined = "\n".join(notes)
         for want in ("pentagi has 12 screenshots", "screenshot 5: not a PNG", "screenshot 6: too large",
                      "screenshot 7: not copied"):
@@ -665,6 +672,14 @@ class TestSecopsFlowSafety(unittest.TestCase):
         with mock.patch.object(self.flow, "SHOT_MAX_TOTAL", 2 * len(self.PNG)):
             shots, notes = self.flow.copy_screenshots(7, dest)
         self.assertEqual(len(shots), 2)
+        self.assertIn("3 screenshots not copied", "\n".join(notes))
+        # the total runs out in the middle of a file: that's the total, not a file too large
+        for f in os.listdir(dest):
+            os.unlink(dest / f)
+        with mock.patch.object(self.flow, "SHOT_MAX_TOTAL", 2 * len(self.PNG) + 10):
+            shots, notes = self.flow.copy_screenshots(7, dest)
+        self.assertEqual(len(shots), 2)
+        self.assertNotIn("too large", "\n".join(notes))
         self.assertIn("3 screenshots not copied", "\n".join(notes))
         # pentagi down: a note, not an exception
         with mock.patch.object(self.flow, "BASE", "http://127.0.0.1:9/api/v1"):
@@ -766,6 +781,40 @@ exec cat {shlex.quote(str(tar_path))}""")
                 mock.patch.object(self.flow, "report") as r, mock.patch.object(self.flow.signal, "signal"):
             self.flow.main()
         self.assertEqual(r.call_args.kwargs, {"render": False})
+
+    def test_an_interrupted_drawing_removes_its_container(self):
+        page = self.t / "p.html"
+        page.write_text("<script>while(1){}</script>")
+        for dest in ("d1", "d2"):
+            (self.t / dest).mkdir()
+        for exc in (KeyboardInterrupt(), SystemExit(143)):
+            seen = []
+
+            def run(cmd, **kw):
+                seen.append(cmd[1])
+                if cmd[1] == "run":
+                    raise exc
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            work = self.t / f"work-{len(seen)}-{type(exc).__name__}"
+            work.mkdir()
+            with mock.patch.object(self.flow.subprocess, "run", run), self.assertRaises(type(exc)):
+                self.flow.render_pages([page], self.t / "d1", work)
+            self.assertEqual(seen, ["run", "rm"], exc)
+
+    def test_drawing_stops_once_when_chromium_is_missing(self):
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/a.html", data=b"a"),
+                   _entry("workspace/b.html", data=b"b")]
+        docker = self.render_docker(members, run="none")
+        text = Path(docker).read_text().replace("  exit 0\nfi", "  echo 'exec: \"chromium\": executable file not found' >&2; exit 127\nfi")
+        Path(docker).write_text(text)
+        res, _ = self.report(docker)
+        self.assertEqual(len([c for c in self.docker_calls() if c[0] == "run"]), 1)
+        self.assertIn("the pinned Kali image has no chromium", (res.path / "SUMMARY.md").read_text())
+
+    def test_a_fifo_instead_of_a_png_is_not_waited_for(self):
+        fifo = self.t / "page.png"
+        os.mkfifo(fifo)
+        self.assertIsNone(self.flow._read_capped(fifo, 100))
 
     # ------------------------------------------------------------ workspace export
     def test_copy_workspace_keeps_only_plain_files(self):

@@ -935,12 +935,14 @@ def _write_new(path, data):
 def _read_capped(path, cap):
     """The bytes of a plain file (not followed if it's a link), or None if it's larger than cap or unreadable."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        # O_NONBLOCK: a FIFO (which a taken-over render container could leave) must not block the open forever
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return None
     with os.fdopen(fd, "rb") as fh:
         if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
             return None
+        os.set_blocking(fd, True)
         data = fh.read(cap + 1)
     return data if len(data) <= cap else None
 
@@ -952,7 +954,9 @@ def copy_screenshots(fid, dest):
     notes = []
     try:
         d, _, cut = _get_capped(f"/flows/{fid}/screenshots/",
-                                {"type": "init", "page": 1, "pageSize": SHOT_MAX_COUNT}, SHOT_LIST_MAX)
+                                {"type": "init", "page": 1, "pageSize": SHOT_MAX_COUNT,
+                                 # pentagi lists newest first unless asked: the first page must be the oldest
+                                 "sort[]": json.dumps({"prop": "id", "order": "ascending"})}, SHOT_LIST_MAX)
     except (ApiError, SyncError, requests.RequestException, ValueError) as e:
         return [], [f"pentagi's screenshot list couldn't be read: {str(e)[:200]}"]
     if cut is not None:
@@ -981,11 +985,16 @@ def copy_screenshots(fid, dest):
         if used >= SHOT_MAX_TOTAL:
             notes.append(f"{SHOT_MAX_TOTAL // 2**20} MiB copied: {len(todo) - n} screenshots not copied")
             break
+        cap = min(SHOT_MAX_FILE, SHOT_MAX_TOTAL - used)
         try:
-            data = _get_file(f"/flows/{fid}/screenshots/{r['id']}/file", min(SHOT_MAX_FILE, SHOT_MAX_TOTAL - used))
+            data = _get_file(f"/flows/{fid}/screenshots/{r['id']}/file", cap)
         except (ApiError, SyncError, requests.RequestException) as e:
             notes.append(f"screenshot {r['id']}: not copied ({str(e)[:200]})")
             continue
+        if data is None and cap < SHOT_MAX_FILE:
+            # over what's left of the total, not over the one-file limit: the total is reached
+            notes.append(f"{SHOT_MAX_TOTAL // 2**20} MiB copied: {len(todo) - n} screenshots not copied")
+            break
         if data is None:
             notes.append(f"screenshot {r['id']}: too large, not copied")
             continue
@@ -993,7 +1002,11 @@ def copy_screenshots(fid, dest):
             notes.append(f"screenshot {r['id']}: not a PNG, not copied")
             continue
         name = f"shot-{r['id']:06d}.png"
-        _write_new(dest / name, data)
+        try:
+            _write_new(dest / name, data)
+        except OSError as e:
+            notes.append(f"screenshot {r['id']}: couldn't be saved ({_errname(e)}); the rest weren't copied")
+            break
         used += len(data)
         shots.append(Shot(name, str(r.get("url") or "")[:2000], str(r.get("created_at") or "")[:64], len(data)))
     return shots, notes
@@ -1039,9 +1052,13 @@ def render_pages(pages, dest, work):
         # A fresh pair of folders per page: nothing of one page is left for the next to read.
         shutil.rmtree(work / "in", ignore_errors=True)
         shutil.rmtree(work / "out", ignore_errors=True)
-        (work / "in").mkdir(mode=0o700)
-        (work / "out").mkdir(mode=0o700)
-        _write_new(work / "in" / "page.html", data)
+        try:
+            (work / "in").mkdir(mode=0o700)
+            (work / "out").mkdir(mode=0o700)
+            _write_new(work / "in" / "page.html", data)
+        except OSError as e:
+            notes.append(f"couldn't prepare a page for drawing ({_errname(e)}): the rest weren't drawn")
+            break
         cname = f"secstack-render-{secrets.token_hex(6)}"
         cmd = [DOCKER, "run", "--rm", "--pull", "never", "--name", cname,
                "--user", f"{os.getuid()}:{os.getgid()}", "--network", "none", "--read-only",
@@ -1049,21 +1066,29 @@ def render_pages(pages, dest, work):
                "--pids-limit", "256", "--memory", "1g", "--shm-size", "64m", "-e", "HOME=/tmp",
                "-v", f"{work / 'in'}:/in:ro", "-v", f"{work / 'out'}:/out", "--entrypoint", "chromium",
                image, *CHROMIUM_ARGS, "--screenshot=/out/page.png", "file:///in/page.html"]
+        ran = False
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=min(RENDER_TIME_LIMIT_S, left))
+            ran = True
         except subprocess.TimeoutExpired:
-            # The docker CLI is gone, the container isn't: remove it.
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run([DOCKER, "rm", "-f", cname], capture_output=True, timeout=DOCKER_TIMEOUT_S)
             done.append((page, None, f"timed out after {RENDER_TIME_LIMIT_S} s"))
             continue
         except OSError as e:
             notes.append(f"docker couldn't run ({type(e).__name__}): saved pages weren't drawn")
             break
+        finally:
+            if not ran:
+                # Timeout, SIGTERM (SystemExit) or Ctrl-C: the docker CLI is gone, the container isn't (a page
+                # that never stops would keep it running). Remove it, and let a SIGTERM wait for that.
+                with _finish_first(), contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run([DOCKER, "rm", "-f", cname], capture_output=True, timeout=DOCKER_TIMEOUT_S)
         if r.returncode != 0:
             err = r.stderr.decode("utf-8", "ignore")
             if "No such image" in err or "pull access denied" in err:
                 notes.append(f"the pinned Kali image isn't on this Mac ({image}): saved pages weren't drawn")
+                break
+            if r.returncode in (126, 127) or "executable file not found" in err:
+                notes.append(f"the pinned Kali image has no chromium ({image}): saved pages weren't drawn")
                 break
             done.append((page, None, f"chromium failed (exit {r.returncode})"))
             continue
