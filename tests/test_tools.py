@@ -530,7 +530,8 @@ class TestSecopsFlowSafety(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         for k, v in {"NVD_URL": f"http://127.0.0.1:{srv.server_address[1]}/rest/json/cves/2.0", "IS_MAC": False,
-                     "time": types.SimpleNamespace(time=real_time.time, sleep=lambda s: None)}.items():
+                     "time": types.SimpleNamespace(time=real_time.time, monotonic=real_time.monotonic,
+                                                  sleep=lambda s: None)}.items():
             p = mock.patch.object(self.flow, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -582,14 +583,189 @@ class TestSecopsFlowSafety(unittest.TestCase):
                 _entry("workspace/dev", tarfile.CHRTYPE),
                 _entry("workspace/notes/scan.txt/deeper", data=b"x")]     # a file used as a folder
 
-    def report(self, docker, msgs=(), flow=None, expect=None):
+    def report(self, docker, msgs=(), flow=None, expect=None, shots=None, render=True):
         f = self.flow
+        # pentagi's screenshots: none unless the test brings its own (the real call would go to pentagi)
+        shots = shots or (lambda fid, dest: ([], []))
         with mock.patch.object(f, "DOCKER", docker), \
                 mock.patch.object(f, "api", lambda *a, **k: dict(flow or {"title": "t", "status": "finished"})), \
                 mock.patch.object(f, "rows", lambda path, key: [dict(m) for m in msgs] if key == "msglogs" else []), \
+                mock.patch.object(f, "copy_screenshots", shots), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            res = f.report(7, expect)
+            res = f.report(7, expect, render=render)
         return res, out.getvalue()
+
+    # ------------------------------------------------------------ screenshots
+    def serve_shots(self, listing, files):
+        """pentagi's screenshot endpoints: the list (listing, as is) and /<id>/file (files[id], bytes)."""
+        calls = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?")[0].rstrip("/")
+                calls.append(path)
+                if path.endswith("/screenshots"):
+                    body = json.dumps({"status": "success", "data": listing}).encode()
+                else:
+                    sid = int(path.split("/")[-2])
+                    body = files.get(sid)
+                    if body is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        p = mock.patch.object(self.flow, "BASE", f"http://127.0.0.1:{srv.server_address[1]}/api/v1")
+        p.start()
+        self.addCleanup(p.stop)
+        return calls
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 100
+
+    def test_screenshots_are_copied_by_id_png_only_within_limits(self):
+        rows = [{"id": 9, "url": "http://172.30.0.10/\x1b]52;c;evil\x07", "created_at": "t9"},
+                {"id": 3, "url": "http://172.30.0.11:3000/", "created_at": "t3"},
+                {"id": 3, "url": "dup"}, {"id": "4", "url": "string id"}, {"id": True}, {"id": -1}, {"id": 5},
+                {"id": 6}, {"id": 7}, "not a row"]
+        files = {9: self.PNG, 3: self.PNG + b"y", 5: b"<html>not an image", 6: self.PNG * 100}
+        calls = self.serve_shots({"screenshots": rows, "total": 12}, files)
+        dest = self.t / "shots"
+        dest.mkdir()
+        with mock.patch.object(self.flow, "SHOT_MAX_FILE", 1000):
+            shots, notes = self.flow.copy_screenshots(7, dest)
+        # whole-number ids only, each once, oldest first; names from the id, never from pentagi's text
+        self.assertEqual([x.name for x in shots], ["shot-000003.png", "shot-000009.png"])
+        self.assertEqual(sorted(os.listdir(dest)), ["shot-000003.png", "shot-000009.png"])
+        self.assertEqual((dest / "shot-000009.png").read_bytes(), self.PNG)
+        self.assertEqual(stat.S_IMODE((dest / "shot-000009.png").stat().st_mode), 0o600)
+        self.assertEqual([c.rsplit("/", 2)[-2] for c in calls[1:]], ["3", "5", "6", "7", "9"])
+        joined = "\n".join(notes)
+        for want in ("pentagi has 12 screenshots", "screenshot 5: not a PNG", "screenshot 6: too large",
+                     "screenshot 7: not copied"):
+            self.assertIn(want, joined)
+        # in SUMMARY.md the URLs are agent text: escaped, in a code block; images go by secstack's names
+        md = "\n".join(self.flow._shot_lines(self.t, shots, notes, [], [], []))
+        self.assertNotIn("\x1b", md)
+        self.assertIn("\\x1b]52;c;evil\\x07", md)
+        self.assertIn("![shot-000009.png](screenshots/shot-000009.png)", md)
+
+    def test_screenshot_limits_and_failures_are_notes(self):
+        rows = [{"id": n} for n in range(1, 6)]
+        self.serve_shots({"screenshots": rows, "total": 5}, {n: self.PNG for n in range(1, 6)})
+        dest = self.t / "shots"
+        dest.mkdir()
+        with mock.patch.object(self.flow, "SHOT_MAX_TOTAL", 2 * len(self.PNG)):
+            shots, notes = self.flow.copy_screenshots(7, dest)
+        self.assertEqual(len(shots), 2)
+        self.assertIn("3 screenshots not copied", "\n".join(notes))
+        # pentagi down: a note, not an exception
+        with mock.patch.object(self.flow, "BASE", "http://127.0.0.1:9/api/v1"):
+            shots, notes = self.flow.copy_screenshots(7, dest)
+        self.assertEqual(shots, [])
+        self.assertIn("screenshot list couldn't be read", notes[0])
+
+    def render_docker(self, members, run="png"):
+        """A docker that streams members for `cp`, and for `run` logs the page it was given and writes a PNG
+        (run="png"), nothing ("none"), sleeps ("hang") or says the image is missing ("noimage")."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        tar_path = self.t / "ws.tar"
+        tar_path.write_bytes(buf.getvalue())
+        seen = shlex.quote(str(self.t / "seen-pages"))
+        act = {"png": "printf '\\211PNG\\r\\n\\032\\nimg' > \"$o/page.png\"; exit 0",
+               "none": "exit 0", "hang": "sleep 5; exit 0",
+               "noimage": "echo 'Unable to find image: No such image' >&2; exit 125"}[run]
+        return self.stub(f"""if [ "$1" = run ]; then
+  for a; do case "$a" in *:/in:ro) i=${{a%:/in:ro}};; *:/out) o=${{a%:/out}};; esac; done
+  cat "$i/page.html" >> {seen}; echo >> {seen}
+  {act}
+fi
+[ "$1" = rm ] && exit 0
+exec cat {shlex.quote(str(tar_path))}""")
+
+    def test_report_draws_saved_pages_offline_and_shows_screenshots(self):
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/evidence", tarfile.DIRTYPE),
+                   _entry("workspace/zz.html", data=b"<p>second</p>"),
+                   _entry("workspace/evidence/sqli.html", data=b"<p>users table</p>"),
+                   _entry("workspace/evidence/xss (1).png", data=b"\x89PNG agent's"),
+                   _entry("workspace/evidence/big.htm", data=b"x" * 2000)]
+
+        def shots(fid, dest):
+            (dest / "shot-000001.png").write_bytes(self.PNG)
+            return [self.flow.Shot("shot-000001.png", "http://172.30.0.10/", "t", len(self.PNG))], []
+        xattr, log = self.xattr_stub()
+        with mock.patch.object(self.flow, "RENDER_MAX_INPUT", 1000), mock.patch.object(self.flow, "IS_MAC", True), \
+                mock.patch.object(self.flow, "XATTR", xattr):
+            res, stdout = self.report(self.render_docker(members), shots=shots)
+        runs = [c for c in self.docker_calls() if c[0] == "run"]
+        self.assertEqual(len(runs), 2)              # big.htm is over the limit: not drawn
+        image = self.flow._lock_image("KALI_PENTEST_IMAGE")
+        self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
+        run = runs[0]
+        for flag in (["--pull", "never"], ["--network", "none"], ["--cap-drop", "ALL"],
+                     ["--security-opt", "no-new-privileges"], ["--user", f"{os.getuid()}:{os.getgid()}"],
+                     ["--entrypoint", "chromium", image]):
+            self.assertIn(" ".join(flag), " ".join(run))
+        self.assertIn("--read-only", run)
+        self.assertTrue([a for a in run if a.endswith("/.render/in:/in:ro")])
+        self.assertEqual(run[-2:], ["--screenshot=/out/page.png", "file:///in/page.html"])
+        # evidence/ first; each page alone in its folder
+        self.assertEqual((self.t / "seen-pages").read_text(), "<p>users table</p>\n<p>second</p>\n")
+        self.assertEqual(sorted(os.listdir(res.path / "rendered")), ["page-001.png", "page-002.png"])
+        self.assertEqual(sorted(os.listdir(res.path / "screenshots")), ["shot-000001.png"])
+        self.assertFalse([n for n in os.listdir(res.path) if n.startswith(".")])
+        md = (res.path / "SUMMARY.md").read_text()
+        self.assertIn("- Screenshots: 1 from pentagi's browser (./screenshots), 1 images saved by the agent "
+                      "(./workspace), 2 saved pages drawn (./rendered)", md)
+        self.assertIn("![page-001.png](rendered/page-001.png)", md)
+        self.assertIn("![agent image 1](workspace/evidence/xss%20%281%29.png)", md)
+        self.assertIn("(not drawn: over 0 MiB or unreadable)  <-  workspace/evidence/big.htm", md)
+        self.assertIn("screenshots: 1 + 1 + 2 drawn", stdout)
+        # every staged folder is marked before it's moved into view, then the whole report
+        marked = [line.split("|")[0].split(" ")[-1] for line in log.read_text().splitlines()]
+        self.assertEqual(marked, [str(res.path / x) for x in (".copying", ".screenshots", ".rendered")] + [str(res.path)])
+        for p in [res.path, *res.path.rglob("*")]:
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o700 if p.is_dir() else 0o600, p)
+
+    def test_drawing_failures_are_notes(self):
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/a.html", data=b"a"),
+                   _entry("workspace/b.html", data=b"b")]
+        # the pinned image isn't there: say so once and stop
+        res, _ = self.report(self.render_docker(members, run="noimage"))
+        self.assertEqual(len([c for c in self.docker_calls() if c[0] == "run"]), 1)
+        self.assertIn("the pinned Kali image isn't on this Mac", (res.path / "SUMMARY.md").read_text())
+        self.assertFalse(os.path.exists(res.path / "rendered"))
+        # no PNG written
+        self.calls.unlink()
+        res, _ = self.report(self.render_docker(members, run="none"))
+        self.assertEqual((res.path / "SUMMARY.md").read_text().count("(not drawn: no PNG written, or too large)"), 2)
+        # a page that hangs: its container is removed
+        self.calls.unlink()
+        with mock.patch.object(self.flow, "RENDER_TIME_LIMIT_S", 1):
+            res, _ = self.report(self.render_docker(members[:2], run="hang"))
+        rm = [c for c in self.docker_calls() if c[0] == "rm"]
+        self.assertEqual(len(rm), 1)
+        self.assertRegex(rm[0][2], r"^secstack-render-[0-9a-f]{12}$")
+        self.assertIn("(not drawn: timed out after 1 s)", (res.path / "SUMMARY.md").read_text())
+        # --no-render: no container at all
+        self.calls.unlink()
+        res, _ = self.report(self.render_docker(members), render=False)
+        self.assertFalse([c for c in self.docker_calls() if c[0] == "run"])
+        self.assertIn("2 saved pages not drawn (--no-render)", (res.path / "SUMMARY.md").read_text())
+        with mock.patch.object(sys, "argv", ["secops-flow", "report", "7", "--no-render"]), \
+                mock.patch.object(self.flow, "report") as r, mock.patch.object(self.flow.signal, "signal"):
+            self.flow.main()
+        self.assertEqual(r.call_args.kwargs, {"render": False})
 
     # ------------------------------------------------------------ workspace export
     def test_copy_workspace_keeps_only_plain_files(self):

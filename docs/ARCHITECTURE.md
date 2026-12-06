@@ -204,6 +204,19 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
   written escaped. `SUMMARY.md` opens with the CVE check and shows agent text
   escaped in code blocks, every line behind a gutter, long texts shortened. On macOS the folder is
   quarantined; files 600, folders 700.
+- **Screenshot evidence.** The flow templates ask agents to screenshot each confirmed web finding with
+  the headless Chromium in their Kali terminal (`/workspace/evidence/*.png`), and to save pages behind a
+  login or a POST as HTML. `secstack report` then adds three kinds to `SUMMARY.md`, shown inline:
+  pentagi's own screenshots (its browser tool's, up to 200 PNGs, 16 MiB each, 512 MiB in all, into
+  `./screenshots`), the image files the agent saved, and the workspace's saved pages (`.html`, `.htm`,
+  up to 50) drawn to PNG into `./rendered`. Drawing runs Chromium from the pinned Kali image, one
+  container per page: no network (a page loads nothing from elsewhere and reaches no one), a read-only
+  root, no capabilities, no new privileges, 1 GiB and 256 processes at most, as you, with only a copy of
+  that page mounted read-only, 60 seconds each (`--no-render` skips it). Each kind is made in a hidden
+  folder and quarantined before it's moved into view. pentagi's screenshots come from its scraper, which
+  sits on pentagi's network and can't reach the lab on pentest-net; that stays so on purpose (the
+  scraper also reaches the internet, and joining it to pentest-net would bridge the two), so lab
+  evidence comes from the terminals.
 - **5ire** packaged builds ship app logs to Axiom (`api.axiom.co`). setup offers to add the missing
   IPv4 and IPv6 `/etc/hosts` lines; the audit wants both. 5ire imports `mcp.json` into its own database
   on its first launch and never reads the file again: after that, its MCP servers are changed in

@@ -62,7 +62,8 @@ secstack lab up [--ui] | down | reset [--ui]
                                    DVWA + Juice Shop on pentest-net and hexstrike-net
                                    (--ui: also on 127.0.0.2:8081/8082)
 secstack scope show | add CIDR [note] | rm CIDR | apply | strict | install | test | off
-secstack report FLOW [--expect vendor[,product]]  evidence + NVD check of the CVE IDs (first 100)
+secstack report FLOW [--expect vendor[,product]] [--no-render]
+                                   evidence, screenshots, NVD check of the CVE IDs (first 100)
 secstack watch FLOW [--down] | watch stop [FLOW]  notify on finish or stall, report automatically
                                    (and stop a flow going in circles on one subtask)
 secstack verify-cve FILE... [--expect vendor[,product]]

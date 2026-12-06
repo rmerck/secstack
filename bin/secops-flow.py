@@ -40,6 +40,10 @@ character becomes "_"; SUMMARY.md lists the renames). The flow's logs are read w
 it; msglogs.json and termlogs.json can be up to about 3 times that, since they're written with
 non-ASCII text escaped. Oversized rows and fields are cut and SUMMARY.md says so. SUMMARY.md starts
 with the CVE check; agent text follows as escaped text in code blocks, every line behind a gutter.
+Screenshots: pentagi's own (its browser tool's) are copied into ./screenshots, PNG only, within the SHOT_*
+limits; image files the agent saved are listed; saved web pages in the workspace (.html, .htm, evidence/
+first) are drawn to PNG into ./rendered by Chromium from the pinned Kali image, one container per page with
+no network, a read-only root and no capabilities, as you (--no-render skips it). SUMMARY.md shows them inline.
 On macOS the export is marked as downloaded (quarantine) as soon as it's copied, so Finder asks
 before opening anything in it; a report or watcher stopped by SIGTERM (`secstack watch stop`, stop,
 down, artex) still marks it before it exits.
@@ -67,8 +71,10 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -77,7 +83,7 @@ import threading
 import time
 import unicodedata
 from pathlib import PurePosixPath
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 import urllib3
@@ -94,6 +100,7 @@ NVD_KEY_FILE = SECOPS / "env/nvd-api-key"
 TEMPLATES = SECOPS / "configs/flow-templates"
 PROVIDERS = SECOPS / "configs/pentagi-providers"
 CATALOG = pathlib.Path(__file__).resolve().parent.parent / "models" / "catalog.json"
+IMAGES_LOCK = pathlib.Path(__file__).resolve().parent.parent / "upstream" / "images.lock"
 BASE = os.environ.get("PENTAGI_URL", "https://127.0.0.1:8443/api/v1").rstrip("/")
 DOCKER = "/Applications/Docker.app/Contents/Resources/bin/docker"
 DOCKER_TIMEOUT_S = 60               # `docker inspect`: a hung Docker Desktop must not stop the report
@@ -137,6 +144,27 @@ LOG_READ_MAX = 256 * 2**20          # bytes read for it, counting rows too large
 LOG_ROW_MAX = 4 * 2**20             # a larger row is kept as a note (pentagi still has it)
 LOG_FIELD_MAX = 2**20               # characters kept of one text field
 LOG_PAGE = 1000                     # pentagi's largest page
+
+# Screenshots. pentagi's own (taken by its browser tool, through its scraper) are fetched by id. Saved web pages in
+# the workspace (.html, .htm) are drawn to PNG offline, in a container with no network.
+SHOT_MAX_COUNT = 200                # pentagi screenshots listed and copied per report (the rest are counted)
+SHOT_LIST_MAX = 4 * 2**20           # bytes of pentagi's screenshot list read
+SHOT_MAX_FILE = 16 * 2**20          # a larger screenshot is skipped (noted)
+SHOT_MAX_TOTAL = 512 * 2**20        # past it the rest are skipped (noted)
+SHOT_TIME_LIMIT_S = 300             # all downloads of one report
+SHOT_EMBED = 50                     # images shown inline in SUMMARY.md, per kind
+RENDER_MAX_PAGES = 50               # saved pages drawn per report
+RENDER_MAX_INPUT = 8 * 2**20        # a larger page isn't drawn
+RENDER_MAX_OUTPUT = 16 * 2**20      # a larger drawing is dropped
+RENDER_TIME_LIMIT_S = 60            # one page, container start included
+RENDER_TOTAL_S = 900                # all pages of one report
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+PAGE_EXTS = (".html", ".htm")
+# Chromium in the pinned Kali image (the terminals' own). --no-sandbox: the container is the sandbox (Chromium's
+# needs capabilities the container doesn't get); --virtual-time-budget lets a page's own scripts finish drawing.
+CHROMIUM_ARGS = ("--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
+                 "--window-size=1280,900", "--virtual-time-budget=3000")
 
 # What _esc() writes as an escape: every character Python doesn't call printable, i.e. Unicode's "other" and
 # separator categories (Cc controls, Cf format: bidi controls, zero-width and tag characters, the soft hyphen;
@@ -879,7 +907,220 @@ def _quarantine(path):
     return r.returncode == 0
 
 
-def report(fid, expect=None):
+Shot = collections.namedtuple("Shot", "name url created size")
+
+
+def _get_file(path, cap):
+    """GET a file from pentagi: its bytes, or None when it's longer than cap (at most cap + 64 KiB is read)."""
+    r = LOCAL.request("GET", _base() + path, headers={"Authorization": f"Bearer {_token()}"},
+                      verify=False, timeout=60, stream=True)
+    with contextlib.closing(r):
+        if r.status_code >= 400:
+            raise ApiError(f"pentagi GET {path} -> {r.status_code}", r.status_code)
+        buf = bytearray()
+        for chunk in r.iter_content(1 << 16):
+            buf += chunk
+            if len(buf) > cap:
+                return None
+    return bytes(buf)
+
+
+def _write_new(path, data):
+    """Write data to a new file (never through a link, never over a file), owner-only."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def _read_capped(path, cap):
+    """The bytes of a plain file (not followed if it's a link), or None if it's larger than cap or unreadable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(cap + 1)
+    return data if len(data) <= cap else None
+
+
+def copy_screenshots(fid, dest):
+    """Copy pentagi's screenshots of flow fid (its browser tool's, through the scraper) into dest as
+    shot-<id>.png, within the SHOT_* limits. Only PNG data is kept. Returns ([Shot], [notes]); a failure is a
+    note, never an exception: the rest of the report doesn't depend on it."""
+    notes = []
+    try:
+        d, _, cut = _get_capped(f"/flows/{fid}/screenshots/",
+                                {"type": "init", "page": 1, "pageSize": SHOT_MAX_COUNT}, SHOT_LIST_MAX)
+    except (ApiError, SyncError, requests.RequestException, ValueError) as e:
+        return [], [f"pentagi's screenshot list couldn't be read: {str(e)[:200]}"]
+    if cut is not None:
+        listed = _complete_rows(cut, "screenshots")[0]
+        notes.append(f"pentagi's screenshot list is over {SHOT_LIST_MAX // 2**20} MiB; only its first "
+                     f"{len(listed)} entries were read")
+        total = None
+    else:
+        listed = _rows_of(d, "screenshots")
+        total = d.get("total") if isinstance(d, dict) else None
+    # Ids only (whole numbers), each once, oldest first; names are made from them, never from pentagi's text.
+    seen, todo = set(), []
+    for r in listed:
+        i = r.get("id") if isinstance(r, dict) else None
+        if type(i) is int and i > 0 and i not in seen:
+            seen.add(i)
+            todo.append(r)
+    todo.sort(key=lambda r: r["id"])
+    if type(total) is int and total > len(todo):
+        notes.append(f"pentagi has {total} screenshots of this flow; the first {len(todo)} were listed")
+    shots, used, deadline = [], 0, time.monotonic() + SHOT_TIME_LIMIT_S
+    for n, r in enumerate(todo):
+        if time.monotonic() > deadline:
+            notes.append(f"stopped after {SHOT_TIME_LIMIT_S} s: {len(todo) - n} screenshots not copied")
+            break
+        if used >= SHOT_MAX_TOTAL:
+            notes.append(f"{SHOT_MAX_TOTAL // 2**20} MiB copied: {len(todo) - n} screenshots not copied")
+            break
+        try:
+            data = _get_file(f"/flows/{fid}/screenshots/{r['id']}/file", min(SHOT_MAX_FILE, SHOT_MAX_TOTAL - used))
+        except (ApiError, SyncError, requests.RequestException) as e:
+            notes.append(f"screenshot {r['id']}: not copied ({str(e)[:200]})")
+            continue
+        if data is None:
+            notes.append(f"screenshot {r['id']}: too large, not copied")
+            continue
+        if not data.startswith(PNG_MAGIC):
+            notes.append(f"screenshot {r['id']}: not a PNG, not copied")
+            continue
+        name = f"shot-{r['id']:06d}.png"
+        _write_new(dest / name, data)
+        used += len(data)
+        shots.append(Shot(name, str(r.get("url") or "")[:2000], str(r.get("created_at") or "")[:64], len(data)))
+    return shots, notes
+
+
+def _lock_image(key):
+    """The image upstream/images.lock pins as key (name@sha256:digest), or None."""
+    try:
+        text = IMAGES_LOCK.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        k, sep, v = line.strip().partition("=")
+        if sep and k == key and re.fullmatch(r"[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}", v):
+            return v
+    return None
+
+
+def render_pages(pages, dest, work):
+    """Draw saved web pages (workspace .html/.htm files) to PNG files in dest (page-NNN.png), each in its own
+    container: Chromium from the pinned Kali image, run as you, with no network (the page loads nothing from
+    elsewhere and reaches no one), a read-only root, no capabilities, no new privileges, limited memory and
+    processes, and only a copy of that one page mounted (read-only). work is an empty folder of secstack's for
+    the copies. Returns ([(page, png name or None, why)], [notes])."""
+    done, notes = [], []
+    image = _lock_image("KALI_PENTEST_IMAGE")
+    if not image:
+        return [], [f"no pinned KALI_PENTEST_IMAGE in {IMAGES_LOCK}: saved pages weren't drawn"]
+    if ":" in str(work) or "," in str(work):
+        return [], ["the report folder's path has a ':' or ',', which docker -v can't take: saved pages weren't drawn"]
+    if len(pages) > RENDER_MAX_PAGES:
+        notes.append(f"{len(pages)} saved pages; the first {RENDER_MAX_PAGES} were drawn")
+    deadline = time.monotonic() + RENDER_TOTAL_S
+    for n, page in enumerate(pages[:RENDER_MAX_PAGES], 1):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            notes.append(f"stopped after {RENDER_TOTAL_S} s: {min(len(pages), RENDER_MAX_PAGES) - n + 1} pages not drawn")
+            break
+        data = _read_capped(page, RENDER_MAX_INPUT)
+        if data is None:
+            done.append((page, None, f"over {RENDER_MAX_INPUT // 2**20} MiB or unreadable"))
+            continue
+        # A fresh pair of folders per page: nothing of one page is left for the next to read.
+        shutil.rmtree(work / "in", ignore_errors=True)
+        shutil.rmtree(work / "out", ignore_errors=True)
+        (work / "in").mkdir(mode=0o700)
+        (work / "out").mkdir(mode=0o700)
+        _write_new(work / "in" / "page.html", data)
+        cname = f"secstack-render-{secrets.token_hex(6)}"
+        cmd = [DOCKER, "run", "--rm", "--pull", "never", "--name", cname,
+               "--user", f"{os.getuid()}:{os.getgid()}", "--network", "none", "--read-only",
+               "--tmpfs", "/tmp:size=256m,mode=1777", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+               "--pids-limit", "256", "--memory", "1g", "--shm-size", "64m", "-e", "HOME=/tmp",
+               "-v", f"{work / 'in'}:/in:ro", "-v", f"{work / 'out'}:/out", "--entrypoint", "chromium",
+               image, *CHROMIUM_ARGS, "--screenshot=/out/page.png", "file:///in/page.html"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=min(RENDER_TIME_LIMIT_S, left))
+        except subprocess.TimeoutExpired:
+            # The docker CLI is gone, the container isn't: remove it.
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([DOCKER, "rm", "-f", cname], capture_output=True, timeout=DOCKER_TIMEOUT_S)
+            done.append((page, None, f"timed out after {RENDER_TIME_LIMIT_S} s"))
+            continue
+        except OSError as e:
+            notes.append(f"docker couldn't run ({type(e).__name__}): saved pages weren't drawn")
+            break
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "ignore")
+            if "No such image" in err or "pull access denied" in err:
+                notes.append(f"the pinned Kali image isn't on this Mac ({image}): saved pages weren't drawn")
+                break
+            done.append((page, None, f"chromium failed (exit {r.returncode})"))
+            continue
+        png = _read_capped(work / "out" / "page.png", RENDER_MAX_OUTPUT)
+        if not png or not png.startswith(PNG_MAGIC):
+            done.append((page, None, "no PNG written, or too large"))
+            continue
+        name = f"page-{sum(1 for x in done if x[1]) + 1:03d}.png"       # numbered in the order drawn
+        _write_new(dest / name, png)
+        done.append((page, name, None))
+    shutil.rmtree(work / "in", ignore_errors=True)
+    shutil.rmtree(work / "out", ignore_errors=True)
+    return done, notes
+
+
+def _staged(out, name, fill):
+    """Fill out/.name (a hidden folder) with fill(folder), quarantine it, then move it into view as out/name; an
+    empty one is removed. Returns what fill returned."""
+    stage = out / f".{name}"
+    stage.mkdir(mode=0o700)
+    try:
+        res = fill(stage)
+    finally:
+        if any(stage.iterdir()):
+            _quarantine(stage)
+            os.rename(stage, out / name)
+        else:
+            stage.rmdir()
+    return res
+
+
+def _shot_lines(out, shots, shot_notes, images, drawn, draw_notes):
+    """SUMMARY.md's Screenshots section. Agent text (URLs, file names) only ever appears escaped, in code blocks;
+    images are shown inline by names secstack made, or by percent-encoded paths for the agent's own files."""
+    if not (shots or shot_notes or images or drawn or draw_notes):
+        return []
+    lines = ["## Screenshots", ""]
+    if shots or shot_notes:
+        listing = [f"{x.name}  {_esc(x.created)}  {_esc(x.url)}" for x in shots] + [f"note: {_esc(x)}" for x in shot_notes]
+        lines += (["### pentagi's browser tool", ""] + _fence("\n".join(listing), 10 ** 6, len(listing) + 1) + [""]
+                  + [f"![{x.name}](screenshots/{x.name})" for x in shots[:SHOT_EMBED]] + [""])
+    if images:
+        listing = [f"{_esc(p.relative_to(out))}  ({p.stat().st_size} B)" for p in images]
+        lines += (["### Saved by the agent", ""] + _fence("\n".join(listing), 10 ** 6, len(listing) + 1) + [""]
+                  + [f"![agent image {n}]({quote(str(p.relative_to(out)))})"
+                     for n, p in enumerate(images[:SHOT_EMBED], 1)] + [""])
+    if drawn or draw_notes:
+        listing = [f"{name or '(not drawn: ' + why + ')'}  <-  {_esc(p.relative_to(out))}" for p, name, why in drawn]
+        listing += [f"note: {_esc(x)}" for x in draw_notes]
+        lines += (["### Saved pages, drawn by secstack", "",
+                   "Drawn offline, in a container with no network: what a page loads from elsewhere is missing.", ""]
+                  + _fence("\n".join(listing), 10 ** 6, len(listing) + 1) + [""]
+                  + [f"![{name}](rendered/{name})" for _, name, _ in drawn if name][:SHOT_EMBED] + [""])
+    return lines
+
+
+def report(fid, expect=None, render=True):
     """Export a flow into a new folder in $SECOPS/reports (logs, the terminal's workspace, its REPORT.md), check
     its CVE IDs and write SUMMARY.md. Returns a Report."""
     f = api("GET", f"/flows/{fid}")
@@ -890,7 +1131,7 @@ def report(fid, expect=None):
     out = pathlib.Path(tempfile.mkdtemp(prefix=f"flow{fid}-{dt.datetime.now():%Y%m%d-%H%M%S}-", dir=str(REPORTS)))
     finished = False
     try:
-        res = _report(fid, expect, f, out)
+        res = _report(fid, expect, f, out, render)
         finished = True
         return res
     finally:
@@ -901,7 +1142,7 @@ def report(fid, expect=None):
                   file=sys.stderr)
 
 
-def _report(fid, expect, f, out):
+def _report(fid, expect, f, out, render=True):
     msgs = rows(f"/flows/{fid}/msglogs/", "msglogs")
     terms = rows(f"/flows/{fid}/termlogs/", "termlogs")
     logs_cut = bool(getattr(msgs, "truncated", False) or getattr(terms, "truncated", False))
@@ -945,6 +1186,25 @@ def _report(fid, expect, f, out):
                 lines.append(f"Copy INCOMPLETE: {ws.incomplete}")
             (out / "skipped-links.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     incomplete = ws.incomplete if ws else no_copy
+
+    # Screenshots: pentagi's (its browser tool's), image files the agent saved, and saved pages drawn offline.
+    # Each kind is made in a hidden folder and quarantined before it's moved into view, like the workspace.
+    shots, shot_notes = _staged(out, "screenshots", lambda d: copy_screenshots(fid, d))
+    images = [p for p in evidence if p.suffix.lower() in IMAGE_EXTS]
+    # Pages under workspace/evidence/ (where the templates ask for them) come first.
+    pages = sorted((p for p in evidence if p.suffix.lower() in PAGE_EXTS),
+                   key=lambda p: (p.relative_to(out / "workspace").parts[0] != "evidence", str(p)))
+    drawn, draw_notes = [], []
+    if pages and render:
+        work = out / ".render"
+        work.mkdir(mode=0o700)
+        try:
+            drawn, draw_notes = _staged(out, "rendered", lambda d: render_pages(pages, d, work))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    elif pages:
+        draw_notes = [f"{len(pages)} saved pages not drawn (--no-render)"]
+    n_drawn = sum(1 for _, name, _ in drawn if name)
 
     # CVE IDs in priority order (only the first NVD_MAX_IDS are checked): REPORT.md, the report messages
     # (newest first), then the other text evidence; at most CVE_SCAN_FILE / CVE_SCAN_TOTAL bytes of it.
@@ -991,7 +1251,9 @@ def _report(fid, expect, f, out):
              f"- Messages: {len(msgs)} ({', '.join(f'{k} {v}' for k, v in sorted(by_type.items()))})",
              f"- Logs: msglogs.json, termlogs.json ({len(terms)} terminal entries){log_note}",
              f"- Native REPORT.md: {'yes -> ' + _code(native.relative_to(out)) if native else 'not produced'}",
-             f"- Evidence files: {len(evidence)} (in ./workspace){ws_note}", "",
+             f"- Evidence files: {len(evidence)} (in ./workspace){ws_note}",
+             f"- Screenshots: {len(shots)} from pentagi's browser (./screenshots), {len(images)} images saved by "
+             f"the agent (./workspace), {n_drawn} saved pages drawn (./rendered)", "",
              f"Everything below is agent output, shown as text after a {GUTTER.strip()} gutter; control characters "
              f"are written as escapes.", ""]
     if errors:
@@ -1007,6 +1269,7 @@ def _report(fid, expect, f, out):
         lines += (["## Renamed in ./workspace", "", "Names with characters a terminal could act on, or that hide or "
                    "reorder text: each such character is now \"_\" (numbered if that name was taken).", ""]
                   + _fence("\n".join(moves), 10 ** 6, 301) + [""])
+    lines += _shot_lines(out, shots, shot_notes, images, drawn, draw_notes)
     index = [f"{_esc(p.relative_to(out))}  ({p.stat().st_size} B)" for p in evidence[:300]]
     if len(evidence) > 300:
         index.append(f"... and {len(evidence) - 300} more")
@@ -1019,7 +1282,7 @@ def _report(fid, expect, f, out):
                 os.chmod(q, 0o700 if os.path.isdir(q) else 0o600)
     print(f"report: {out}")
     print(f"  native REPORT.md: {'yes' if native else 'no'} | evidence files: {len(evidence)} | "
-          f"CVEs flagged: {flagged}/{cves}"
+          f"screenshots: {len(shots)} + {len(images)} + {n_drawn} drawn | CVEs flagged: {flagged}/{cves}"
           + (f" | workspace copy INCOMPLETE ({incomplete})" if incomplete else "")
           + (" | logs truncated" if logs_cut else ""))
     return Report(out, bool(errors), incomplete, flagged, cves, logs_cut)
@@ -1621,6 +1884,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     expect_help = "vendor[,product] as NVD's CPE names them, e.g. apache,http_server (matched exactly)"
     s = sub.add_parser("report"); s.add_argument("flow", type=int); s.add_argument("--expect", default="", help=expect_help)
+    s.add_argument("--no-render", action="store_true", help="don't draw the workspace's saved web pages (.html) to PNG")
     s = sub.add_parser("watch"); s.add_argument("flow", type=int); s.add_argument("--down", action="store_true")
     s.add_argument("--interval", type=_at_least_one, default=60, help="seconds between polls (1 or more)")
     s.add_argument("--stall", type=_at_least_one, default=45, help="minutes without messages before an alert")
@@ -1663,7 +1927,7 @@ def _dispatch(a):
     if a.cmd in ("report", "watch", "verify-cve"):
         parse_expect(a.expect)           # a bad --expect fails now, not when the flow has ended
     if a.cmd == "report":
-        report(a.flow, a.expect)
+        report(a.flow, a.expect, render=not a.no_render)
     elif a.cmd == "watch":
         return watch(a.flow, a.interval, a.stall, a.down, a.expect, a.loop, a.loop_cap, not a.loop_alert_only)
     elif a.cmd == "verify-cve":

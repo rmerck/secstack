@@ -1573,8 +1573,9 @@ secstack v10: offensive-security workstation control (local abliterated models o
                                 127.0.0.2:8081 / :8082
                                 (needs 127.0.0.2 on lo0: ./setup.sh --only loopback)
  flows
-  secstack report FLOW [--expect vendor[,product]]
-                                export evidence + NVD check of the CVE IDs (first 100)
+  secstack report FLOW [--expect vendor[,product]] [--no-render]
+                                export evidence and screenshots (saved pages drawn offline)
+                                + NVD check of the CVE IDs (first 100)
   secstack watch FLOW [--down]  background watcher: notify on finish/stall, auto-report;
                                 stops a flow stuck in a loop (--loop M, --loop-cap M, --loop-alert-only)
   secstack watch stop [FLOW]
