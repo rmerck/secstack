@@ -1316,8 +1316,8 @@ class TestSetup5ire(unittest.TestCase):
         self.assertIn("/bin/secstack-mcp hexstrike", out)
         self.assertEqual([l for l in out.splitlines() if l.startswith(" - ") and "hexstrike" in l.lower()], [])   # no to-do
 
-    ADD = " - Add or fix HexStrike / Kali docs / pentagi-bridge in 5ire > Tools, one command each: "
-    LAUNCH = "/bin/secstack-mcp hexstrike, kali-docs or pentagi-bridge"
+    ADD = " - Add or fix HexStrike / Kali docs / pentagi-bridge / web search in 5ire > Tools, one command each: "
+    LAUNCH = "/bin/secstack-mcp hexstrike, kali-docs, pentagi-bridge or web-search"
     ROOTS = ", with environment variables SECOPS="
 
     def test_opened_without_mcp_json_lists_what_to_add(self):
@@ -1342,6 +1342,26 @@ class TestSetup5ire(unittest.TestCase):
         self.assertFalse(wrote)
         self.assertIn("ok: 5ire mcp.json exists; left untouched", out)
         self.assertEqual(len([l for l in out.splitlines() if l.startswith(self.ADD) and self.LAUNCH in l]), 1, out)
+
+    def test_setups_from_before_web_search_are_told_to_add_it(self):
+        before = {"mcpServers": {k: v for k, v in
+                                 json.loads((REPO / "configs" / "5ire" / "mcp.json").read_text())["mcpServers"].items()
+                                 if k != "searxng-search"}}
+        # imported already: added in 5ire > Tools
+        out, _ = self.run_step(before, imported=True, default_roots=True)
+        todo = [l for l in out.splitlines() if "web-search" in l]
+        self.assertEqual(len(todo), 1, out)
+        self.assertIn("add a server in 5ire > Tools with the command: ", todo[0])
+        self.assertIn("/bin/secstack-mcp web-search (approval: always", todo[0])
+        # not imported yet: the file can still be replaced
+        out, _ = self.run_step(before, default_roots=True)
+        self.assertIn("ok: 5ire mcp.json lists the secstack servers but not web search", out)
+        self.assertIn("Before opening 5ire, replace ", out)
+        # the current template: nothing to add
+        cur = json.loads((REPO / "configs" / "5ire" / "mcp.json").read_text())
+        for imported in (False, True):
+            out, _ = self.run_step(cur, imported=imported, default_roots=True)
+            self.assertNotIn("web-search", out)
 
     def test_fresh_5ire_gets_the_generated_file(self):
         out, wrote = self.run_step(None)
