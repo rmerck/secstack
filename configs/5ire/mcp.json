@@ -36,6 +36,19 @@
       },
       "isActive": true,
       "approvalPolicy": "always"
+    },
+    "searxng-search": {
+      "name": "Web search (SearXNG)",
+      "description": "Web search through secstack's SearXNG for CVE and version lookups; queries go to public engines. Needs: secstack pentagi",
+      "command": "__SECOPS__/bin/secstack-mcp",
+      "args": [
+        "web-search"
+      ],
+      "env": {
+        "SECOPS": "__SECOPS__"
+      },
+      "isActive": true,
+      "approvalPolicy": "always"
     }
   }
 }

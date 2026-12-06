@@ -19,8 +19,8 @@ in `scope.cidrs`.
 | SearXNG | searxng/searxng | Self-hosted search for pentagi agents (on pentagi's network) |
 | DVWA + Juice Shop | vulnerables/web-dvwa, bkimminich/juice-shop | Local benchmark lab: 172.30.0.10/.11 on pentest-net, 172.30.1.10/.11 on hexstrike-net |
 | `secstack` | this repo | Single control script for all of the above |
-| pentagi-bridge, hexstrike-client | this repo | Stdio MCP servers: 5ire starts and watches pentagi flows; HexStrike's client with its token |
-| secstack-mcp | this repo | One short command per MCP server (`hexstrike`, `kali-docs`, `pentagi-bridge`): 5ire's Command field keeps 128 characters |
+| pentagi-bridge, hexstrike-client, searxng-search | this repo | Stdio MCP servers: 5ire starts and watches pentagi flows; HexStrike's client with its token; web search through SearXNG |
+| secstack-mcp | this repo | One short command per MCP server (`hexstrike`, `kali-docs`, `pentagi-bridge`, `web-search`): 5ire's Command field keeps 128 characters |
 | secops-flow | this repo | Flow reports, watcher, NVD CVE verification, benchmarks, template/provider sync |
 | plan.py | this repo | Hardware detection, memory/CPU sizing, model catalog, recommendation, model install |
 
@@ -153,6 +153,11 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
   `scope.cidrs`, the Docker VM, and the Mac's loopback services through `host.docker.internal`. DNS from
   both networks goes to Docker's resolver, which forwards it, so data can leave in DNS queries. Scope is
   a guard rail for terminal and HexStrike traffic, not a sandbox for the models. See "Known limits" below.
+- **Web search in 5ire** (`secstack-mcp web-search`) runs on the Mac and asks SearXNG through `docker
+  exec searxng`, a fixed Python snippet with the query passed as an argument: SearXNG gets no published
+  port and HexStrike stays on the lab only. It only searches, never fetches the pages it finds, and
+  returns titles, URLs and snippets cut short, without control characters, marked as untrusted. Queries go
+  to public search engines, so the template asks 5ire before each search (`approvalPolicy: always`).
 - **pentagi's terminals get neither the Docker socket nor NET_ADMIN** (`DOCKER_INSIDE=false`,
   `DOCKER_NET_ADMIN=false` in pentagi's `.env`): with the socket a terminal could start a container on
   any network, with NET_ADMIN change their own addresses and routes (NET_RAW, which scans need, already

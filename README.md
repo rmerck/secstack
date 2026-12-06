@@ -95,7 +95,8 @@ install.sh           links the repo into the runtime root (~/GitHub/.sec-ops), i
 bin/                 secstack, secops-flow.py, toolcall-test.py, bench-run.sh, hexstrike-ctl,
                      secstack-mcp (one short command per MCP server, for 5ire)
 mcp/                 pentagi-bridge (5ire -> pentagi REST API), hexstrike-client (adds HexStrike's API
-                     token); stdio MCP servers, loopback only
+                     token), searxng-search (5ire web search through SearXNG); stdio MCP servers, no
+                     new listening ports
 models/catalog.json  the model catalog (<= 15); see models/README.md
 scripts/
   plan.py            hardware detection, sizing, recommendation, selection, model install, weight pins

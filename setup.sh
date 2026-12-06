@@ -514,11 +514,11 @@ step_5ire(){
       warn "5ire's mcp.json runs hexstrike_mcp.py without the API token wrapper (HexStrike refuses it), and 5ire imports it on its first launch"
       pend "Before opening 5ire, replace the hexstrike-ai entry in $(q "$dir/mcp.json") with the one in $(q "$src"): it runs HexStrike through $cmd, which adds its API token"
     elif grep -q 'pentagi-bridge' "$dir/mcp.json" 2>/dev/null; then ok "5ire mcp.json already lists the secstack servers (5ire imports it on its first launch)"
-    else ok "5ire mcp.json exists; left untouched"; pend "Add or fix HexStrike / Kali docs / pentagi-bridge in 5ire > Tools, one command each: $cmd hexstrike, kali-docs or pentagi-bridge$roots (names and approval policies: $(q "$src"))"; fi
+    else ok "5ire mcp.json exists; left untouched"; pend "Add or fix HexStrike / Kali docs / pentagi-bridge / web search in 5ire > Tools, one command each: $cmd hexstrike, kali-docs, pentagi-bridge or web-search$roots (names and approval policies: $(q "$src"))"; fi
   elif [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
     # 5ire reads mcp.json only on its very first launch; after that, servers are added in the app.
     ok "5ire has been opened before; not writing mcp.json"
-    pend "Add or fix HexStrike / Kali docs / pentagi-bridge in 5ire > Tools, one command each: $cmd hexstrike, kali-docs or pentagi-bridge$roots (names and approval policies: $(q "$src"))"
+    pend "Add or fix HexStrike / Kali docs / pentagi-bridge / web search in 5ire > Tools, one command each: $cmd hexstrike, kali-docs, pentagi-bridge or web-search$roots (names and approval policies: $(q "$src"))"
   else
     mkdir -p "$dir"; ( umask 077; cp "$src" "$dir/mcp.json" ); ok "wrote $dir/mcp.json (5ire imports it on first launch)"
   fi

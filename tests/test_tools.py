@@ -1773,7 +1773,8 @@ exec cat {shlex.quote(str(tar_path))}""")
                 self.assertNotIn(piece, str(cm.exception))
 
     def test_no_em_dashes(self):
-        for rel in ("bin/secops-flow.py", "mcp/pentagi-bridge/pentagi_mcp.py", "bin/toolcall-test.py", "bin/bench-run.sh"):
+        for rel in ("bin/secops-flow.py", "mcp/pentagi-bridge/pentagi_mcp.py", "mcp/searxng-search/searxng_mcp.py",
+                    "bin/toolcall-test.py", "bin/bench-run.sh"):
             self.assertNotIn("\N{EM DASH}", (REPO / rel).read_text(encoding="utf-8"), rel)
 
 
@@ -1965,6 +1966,83 @@ class TestBridge(unittest.TestCase):
         for url in ("https://localhost.evil.example/api/v1", "https://10.0.0.5:8443/api/v1", "http://evil/api"):
             with self.subTest(url), self.assertRaises(SystemExit):
                 load("pentagi_bridge_bad", self.BRIDGE, {"PENTAGI_URL": url})
+
+
+
+class TestWebSearch(unittest.TestCase):
+    """mcp/searxng-search: the query reaches SearXNG only as an argument of `docker exec`, and what comes back
+    is cut, cleaned and filtered. A docker stub logs its arguments and prints a canned answer."""
+    SERVER = REPO / "mcp" / "searxng-search" / "searxng_mcp.py"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        mods = mock.patch.dict(sys.modules, _stub_mcp())
+        mods.start()
+        self.addCleanup(mods.stop)
+        self.answer, self.args = self.t / "answer", self.t / "args"
+        self.docker(0, "")
+        self.mod = load("searxng_search", self.SERVER, {"SECSTACK_DOCKER": str(self.t / "docker")})
+
+    def docker(self, rc, err):
+        d = self.t / "docker"
+        d.write_text("#!/bin/sh\n"
+                     f"for a in \"$@\"; do printf '%s\\0' \"$a\"; done > {shlex.quote(str(self.args))}\n"
+                     f"cat {shlex.quote(str(self.answer))} 2>/dev/null; printf '%s' {shlex.quote(err)} >&2; exit {rc}\n")
+        d.chmod(0o755)
+
+    def answer_with(self, d):
+        self.answer.write_text(json.dumps(d) if not isinstance(d, str) else d)
+
+    def test_query_is_an_argument_and_results_are_cleaned(self):
+        q = "x'); import os; os.system('id') #‮"
+        results = [{"url": "http:///go/v1/abc", "title": "redirect stub"},
+                   {"url": "javascript:alert(1)", "title": "js"},
+                   {"url": "https://user@evil.example/", "title": "userinfo"},
+                   {"url": "https://exаmple.com/", "title": "non-ASCII"},
+                   {"url": "https://nvd.nist.gov/vuln/detail/CVE-2021-44228",
+                    "title": "CVE\x1b[8m hidden​\n title", "content": "A" * 900, "engines": ["bing", 7]},
+                   {"url": "https://nvd.nist.gov/vuln/detail/CVE-2021-44228", "title": "duplicate"},
+                   "junk"] + [{"url": f"https://e{n}.example/", "title": f"r{n}"} for n in range(30)]
+        self.answer_with({"results": results, "unresponsive_engines": [["google", "timeout"]]})
+        out = json.loads(self.mod.web_search(q, 50, "it"))
+        args = self.args.read_text().split("\0")[:-1]
+        self.assertEqual(args[:5], ["exec", "searxng", "python3", "-I", "-c"])
+        self.assertEqual(args[5], self.mod.INNER)
+        self.assertNotIn("os.system", args[5])
+        self.assertEqual(args[6:], [" ".join(q.split()), "it"])
+        urls = [r["url"] for r in out["results"]]
+        self.assertEqual(len(urls), 20)                         # at most RESULTS_MAX
+        self.assertEqual(urls[0], "https://nvd.nist.gov/vuln/detail/CVE-2021-44228")
+        self.assertEqual(len(set(urls)), 20)
+        first = out["results"][0]
+        self.assertEqual(first["title"], "CVE [8m hidden title")
+        self.assertEqual(len(first["snippet"]), self.mod.SNIPPET_MAX)
+        self.assertEqual(first["engines"], ["bing", "7"])
+        self.assertEqual(out["unresponsive_engines"], ["google"])
+        self.assertIn("untrusted", out["note"])
+
+    def test_bad_input_never_reaches_docker(self):
+        for q, kw in (("", {}), ("a" * 401, {}), ("a\x00b", {}), ("ok", {"category": "images"})):
+            with self.subTest(q=q[:10], kw=kw), self.assertRaises(ValueError):
+                self.mod.web_search(q, **kw)
+        self.assertFalse(self.args.exists())
+
+    def test_failures_say_why(self):
+        self.docker(1, "Error response from daemon: No such container: searxng")
+        with self.assertRaisesRegex(RuntimeError, "secstack pentagi"):
+            self.mod.web_search("q")
+        self.docker(0, "")
+        self.answer_with("<html>not json")
+        with self.assertRaisesRegex(RuntimeError, "isn't JSON"):
+            self.mod.web_search("q")
+        self.answer_with([1, 2])
+        with self.assertRaisesRegex(RuntimeError, "JSON object"):
+            self.mod.web_search("q")
+        with mock.patch.object(self.mod, "DOCKER", str(self.t / "missing")), \
+                self.assertRaisesRegex(RuntimeError, "Docker Desktop"):
+            self.mod.web_search("q")
 
 
 # --------------------------------------------------------------------------- shell functional tests

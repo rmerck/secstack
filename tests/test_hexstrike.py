@@ -1104,7 +1104,7 @@ class TestClientConfigs(unittest.TestCase):
         # 5ire > Tools from the generated file must fit, even under a long home folder.
         home = "/Users/" + "u" * 32
         servers = json.loads(self.FIVEIRE.read_text())["mcpServers"]
-        self.assertEqual(sorted(servers), ["hexstrike-ai", "kali-tools", "pentagi-bridge"])
+        self.assertEqual(sorted(servers), ["hexstrike-ai", "kali-tools", "pentagi-bridge", "searxng-search"])
         for key, e in servers.items():
             line = " ".join([e["command"]] + e["args"]).replace("__SECOPS__", home + "/GitHub/.sec-ops")
             with self.subTest(server=key):
@@ -1196,6 +1196,13 @@ class TestMcpLauncher(unittest.TestCase):
         rc, out, err = self.run_launcher("pentagi-bridge", SECOPS=str(secops), SECSTACK_GH=str(gh))
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, [f"{secops}/mcp/pentagi-bridge/pentagi_mcp.py", f"SECOPS={secops}", f"GH={gh}"])
+        for name in ("web-search", "searxng-search"):
+            rc, out, err = self.run_launcher(name, SECOPS=str(secops), SECSTACK_GH=str(gh))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, [f"{secops}/mcp/searxng-search/searxng_mcp.py", f"SECOPS={secops}", f"GH={gh}"])
+        # no arguments: nothing for a client to slip in
+        rc, out, err = self.run_launcher("web-search", "--x", SECOPS=str(secops))
+        self.assertEqual((rc, out), (2, []))
 
     def test_kali_docs_runs_the_offline_container(self):
         rc, out, err = self.run_launcher("kali-docs")
