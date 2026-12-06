@@ -1271,6 +1271,10 @@ class TestInstallModels(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.catalog = copy.deepcopy(plan.load_catalog())
+        # Start every case unpinned: the tests set the pins they need, and the real catalog's pins
+        # (recorded on a working Mac) would otherwise make the fake hub's weights look tampered with.
+        for x in self.catalog:
+            x.pop("weights_sha256", None)
         self.by_id = {x["id"]: x for x in self.catalog}
         self.ol = FakeOllama(t / "ollama", self.LAYOUT)
         self.wref, self.aref = self.by_id[self.W]["source"]["ref"], self.by_id[self.A]["source"]["ref"]
@@ -1647,7 +1651,11 @@ class TestPinWeights(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
-        shutil.copy(plan.CATALOG_PATH, t / "catalog.json")
+        # A copy of the real catalog with its weight pins removed, so pin-weights starts from scratch.
+        data = json.loads(plan.CATALOG_PATH.read_text())
+        for x in data["models"]:
+            x.pop("weights_sha256", None)
+        (t / "catalog.json").write_text(json.dumps(data, indent=1) + "\n")
         self.ol = FakeOllama(t / "ollama", self.LAYOUT)
         cat = {x["id"]: x for x in plan.load_catalog()}
         self.alias, self.ref = cat["gpt-oss-20b"]["alias"], cat["gpt-oss-20b"]["source"]["ref"]
