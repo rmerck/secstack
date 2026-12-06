@@ -1575,7 +1575,8 @@ secstack v10: offensive-security workstation control (local abliterated models o
  flows
   secstack report FLOW [--expect vendor[,product]]
                                 export evidence + NVD check of the CVE IDs (first 100)
-  secstack watch FLOW [--down]  background watcher: notify on finish/stall, auto-report
+  secstack watch FLOW [--down]  background watcher: notify on finish/stall, auto-report;
+                                stops a flow stuck in a loop (--loop M, --loop-cap M, --loop-alert-only)
   secstack watch stop [FLOW]
   secstack verify-cve FILE... [--expect vendor[,product]]
   secstack templates [--create-only]

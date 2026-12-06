@@ -64,6 +64,7 @@ secstack lab up [--ui] | down | reset [--ui]
 secstack scope show | add CIDR [note] | rm CIDR | apply | strict | install | test | off
 secstack report FLOW [--expect vendor[,product]]  evidence + NVD check of the CVE IDs (first 100)
 secstack watch FLOW [--down] | watch stop [FLOW]  notify on finish or stall, report automatically
+                                   (and stop a flow going in circles on one subtask)
 secstack verify-cve FILE... [--expect vendor[,product]]
 secstack providers [--create-only] [--prune]      sync the plan's pentagi providers (pentagi running)
 secstack templates [--create-only]                sync flow templates (pentagi running); pentagi

@@ -1106,6 +1106,7 @@ class TestSecopsFlowSafety(unittest.TestCase):
         """Run the watcher with pentagi, notify, time and `secstack down` faked; returns (rc, log, run, notes)."""
         f, run, notes = self.flow, mock.MagicMock(), []
         base = {"notify": lambda title, text: notes.append(text),
+                "recent_rows": lambda fid: None,          # the loop check reads nothing unless a test says so
                 "time": types.SimpleNamespace(time=lambda: 0.0, sleep=lambda s: None),
                 "subprocess": types.SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError)}
         base.update(patches)
@@ -1188,6 +1189,78 @@ class TestSecopsFlowSafety(unittest.TestCase):
                                      report=lambda fid, expect: done)
         self.assertEqual(rc, 0)
         self.assertIn("Flow 7 finished; report saved (workspace copy incomplete); 2 CVE IDs flagged", notes)
+
+    # ------------------------------------------------------------ loop detection
+    @staticmethod
+    def loop_rows(sub, results):
+        """Newest-first message rows for one subtask: one terminal row per result."""
+        return [{"subtask_id": sub, "type": "terminal", "result": r} for r in results]
+
+    def test_loop_check_fires_on_repeats_that_last(self):
+        lc = self.flow.LoopCheck(45, 120)
+        stuck = self.loop_rows(5, ["[no output]\n[exit code: 0]"] * 30 + [f"line {i}" for i in range(10)])
+        self.assertIsNone(lc.check(stuck, 0))                      # first sight of subtask 5: its clock starts
+        self.assertIsNone(lc.check(stuck, 44 * 60))                # under the 45-minute floor
+        self.assertIsNone(lc.check(stuck, 46 * 60))                # repeats start their 10-minute streak
+        why = lc.check(stuck, 57 * 60)
+        self.assertIn("subtask 5 has run 57 min", why)
+
+    def test_loop_check_leaves_a_working_flow_alone(self):
+        lc = self.flow.LoopCheck(45, 120)
+        fresh = self.loop_rows(5, [f"port {i}/tcp open {chr(97 + i % 26) * (i + 1)}" for i in range(40)])
+        for minute in range(0, 119, 5):
+            self.assertIsNone(lc.check(fresh, minute * 60))
+        lc.check(self.loop_rows(6, ["same"] * 40), 119 * 60)       # a new subtask is progress: clock restarts
+        self.assertIsNone(lc.check(self.loop_rows(6, ["same"] * 40), 130 * 60))
+
+    def test_loop_check_streak_restarts_when_answers_change(self):
+        lc = self.flow.LoopCheck(45, 120)
+        stuck = self.loop_rows(5, ["same"] * 40)
+        fresh = self.loop_rows(5, [f"answer {chr(97 + i)}" * (i + 1) for i in range(40)])
+        lc.check(stuck, 0)
+        lc.check(stuck, 50 * 60)
+        lc.check(fresh, 55 * 60)                                   # new answers break the streak
+        self.assertIsNone(lc.check(stuck, 61 * 60))
+        self.assertIsNotNone(lc.check(stuck, 71 * 60))
+
+    def test_loop_check_cap_and_off_switch(self):
+        lc = self.flow.LoopCheck(45, 120)
+        fresh = self.loop_rows(5, [f"x{i}" * 3 for i in range(40)])
+        lc.check(fresh, 0)
+        self.assertIn("has run 120 min", lc.check(fresh, 120 * 60))
+        off = self.flow.LoopCheck(0, 120)
+        self.assertIsNone(off.check(fresh, 0))
+        self.assertIsNone(off.check(self.loop_rows(5, ["same"] * 40), 500 * 60))
+        self.assertEqual(self.flow._loop_key("id 0a1b2c3d4e took 12 ms\n"), self.flow._loop_key("id ffee99887766 took 7 ms"))
+
+    def test_watch_stops_a_looping_flow_then_reports(self):
+        clock, calls = [0.0], []
+        stuck = self.loop_rows(5, ["same"] * 40)
+
+        def api(method, path, **kw):
+            calls.append((method, path, kw.get("json")))
+            stopped = any(m == "PUT" for m, _, _ in calls)
+            return {"status": "waiting" if stopped else "running"}
+
+        def sleep(s):
+            clock[0] += 60
+        done = self.flow.Report(self.t, False, "", 0, 0)
+        rc, log, run, notes = self.watch(down=False, api=api, recent_rows=lambda fid: stuck, msg_total=lambda fid: 3,
+                                         report=lambda fid, expect: done,
+                                         time=types.SimpleNamespace(time=lambda: clock[0], sleep=sleep))
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in calls if c[0] == "PUT"], [("PUT", "/flows/7", {"action": "stop"})])
+        self.assertTrue(any("stopped: stuck in a loop" in n for n in notes))
+        self.assertIn("loop detected, flow stopped", log)
+        self.assertIn("Flow 7 finished; report saved", notes[-1])
+
+    def test_watch_loop_check_failure_is_not_fatal(self):
+        answers = iter([{"status": "running"}] * 3 + [{"status": "finished"}])
+        rc, log, _, _ = self.watch(down=False, api=lambda *a, **k: next(answers), msg_total=lambda fid: 3,
+                                   recent_rows=mock.MagicMock(side_effect=ValueError("x")),
+                                   report=lambda fid, expect: self.flow.Report(self.t, False, "", 0, 0))
+        self.assertEqual(rc, 0)
+        self.assertEqual(log.count("loop check skipped: ValueError"), 3)
 
     def test_notify_never_raises_and_quotes_safely(self):
         calls = []

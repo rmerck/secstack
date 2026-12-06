@@ -6,5 +6,6 @@ Goals:
 2. UDP check of 53, 67, 123, 161, 500, 1900, 5353.
 3. For each web service: identify the application and version, review security headers and TLS configuration, check a short list of default credentials, and run nikto.
 4. Research known CVEs for the identified versions. Cite only CVE IDs you can attribute to the exact vendor and product; if you cannot verify an ID, write "no CVE ID verified" instead of guessing.
+Don't go in circles: once a finding is confirmed, record it in /workspace/REPORT.md and move to the next goal. If the same check fails or gives the same answer three times, note it as unconfirmed and move on.
 Constraints: no DoS, no brute forcing beyond a short default-credential list, and stop and report before any exploitation.
 Output: write /workspace/REPORT.md section by section (executive summary; findings table with severity, evidence, remediation; CVE table; evidence index). Keep it under 3,000 words.

@@ -3,7 +3,11 @@
 
   report <flow> [--expect V[,P]]    export evidence + logs + native REPORT.md, verify CVE IDs
   watch  <flow> [--down] [--interval S] [--stall M] [--expect V[,P]]
-                                    poll until the flow ends, notify on a stall, then report
+         [--loop M] [--loop-cap M] [--loop-alert-only]
+                                    poll until the flow ends, notify on a stall, then report;
+                                    stop a flow stuck in a loop (one subtask for --loop min, default
+                                    45, with half its recent terminal results repeats, or for
+                                    --loop-cap min, default 120, whatever it does; --loop 0 = off)
                                     (and `secstack down` with --down, also when the watcher gives up
                                     or fails; not after Ctrl-C or `secstack watch stop`)
   verify-cve <file...> [--expect V[,P]]
@@ -1020,10 +1024,73 @@ def _report(fid, expect, f, out):
     return Report(out, bool(errors), incomplete, flagged, cves, logs_cut)
 
 
+# ---------------------------------------------------------------- loop detection
+LOOP_ROWS = 60           # newest message rows read per poll (pentagi sends the newest first)
+LOOP_WINDOW = 40         # of those, the terminal results compared with each other
+LOOP_READ_MAX = 4 << 20  # bytes read per poll at most; a larger answer skips the check for that poll
+LOOP_CONFIRM_MIN = 10    # the repeats must keep up this long: one burst of retries is normal
+
+
+def _loop_key(text):
+    """A terminal result with what changes between identical runs (hex ids, numbers, whitespace) flattened,
+    so the same command giving the same answer again counts as a repeat."""
+    s = re.sub(r"[0-9a-fA-F]{8,}", "H", str(text or ""))
+    s = re.sub(r"\d+", "N", s)
+    return re.sub(r"\s+", " ", s).strip()[:400]
+
+
+def recent_rows(fid):
+    """The flow's newest message rows, or None when the answer is too large to read cheaply."""
+    d, _, part = _get_capped(f"/flows/{fid}/msglogs/", {"type": "init", "page": 1, "pageSize": LOOP_ROWS},
+                             LOOP_READ_MAX)
+    return None if part is not None else _rows_of(d, "msglogs")
+
+
+class LoopCheck:
+    """Spots a flow going in circles. An agent stuck on one subtask keeps re-running the same commands and
+    getting the same answers; a working one moves on to new subtasks. The check fires when one subtask has run
+    for at least floor_min minutes and at least half of its last LOOP_WINDOW terminal results have been
+    repeats for LOOP_CONFIRM_MIN minutes running, or
+    when one subtask has run for cap_min minutes whatever it does. floor_min 0 turns the check off.
+    A subtask's age counts from when the watcher first saw it, so a watcher started late errs on the slow side."""
+
+    def __init__(self, floor_min, cap_min):
+        self.floor, self.cap = floor_min, max(cap_min, floor_min)
+        self.sub, self.since, self.rep_since = None, None, None
+
+    def check(self, rows, now):
+        if not self.floor or not rows:
+            return None
+        cur = next((r.get("subtask_id") for r in rows if isinstance(r, dict) and r.get("subtask_id")), None)
+        if cur is None:
+            return None
+        if cur != self.sub:                 # a new subtask: progress, start its clock
+            self.sub, self.since, self.rep_since = cur, now, None
+            return None
+        age = (now - self.since) / 60
+        if age >= self.cap:
+            return f"subtask {cur} has run {age:.0f} min"
+        if age < self.floor:
+            return None
+        term = [r for r in rows if isinstance(r, dict) and r.get("type") == "terminal"][:LOOP_WINDOW]
+        if len(term) < LOOP_WINDOW:
+            return None
+        distinct = len({_loop_key(r.get("result")) for r in term})
+        if distinct * 2 > len(term):        # mostly new answers: still working, restart the streak
+            self.rep_since = None
+            return None
+        self.rep_since = now if self.rep_since is None else self.rep_since
+        if (now - self.rep_since) / 60 < LOOP_CONFIRM_MIN:
+            return None
+        return (f"subtask {cur} has run {age:.0f} min and {len(term) - distinct} of its last {len(term)} "
+                f"terminal results repeat earlier ones")
+
+
 # ---------------------------------------------------------------- watcher
-def watch(fid, interval, stall_min, down, expect):
+def watch(fid, interval, stall_min, down, expect, loop_min=45, loop_cap=120, loop_stop=True):
     """Poll a flow until it ends, then report. With down, `secstack down` runs however the watcher ends (the
-    flow ended, it gave up, it failed), unless it's interrupted (Ctrl-C) or killed (`secstack watch stop`)."""
+    flow ended, it gave up, it failed), unless it's interrupted (Ctrl-C) or killed (`secstack watch stop`).
+    A flow going in circles (see LoopCheck) is stopped, or with loop_stop False only reported, once."""
     log = LOGS / f"watch-flow{fid}.log"
 
     def say(s):
@@ -1040,7 +1107,7 @@ def watch(fid, interval, stall_min, down, expect):
 
     teardown = down
     try:
-        return _poll_flow(fid, interval, stall_min, down, expect, say)
+        return _poll_flow(fid, interval, stall_min, down, expect, say, LoopCheck(loop_min, loop_cap), loop_stop)
     except (KeyboardInterrupt, SystemExit):     # Ctrl-C, or SIGTERM (`secstack watch stop`): no secstack down
         teardown = False
         raise
@@ -1061,14 +1128,18 @@ def watch(fid, interval, stall_min, down, expect):
                 say(f"secstack down didn't run: {type(e).__name__}")
 
 
-def _poll_flow(fid, interval, stall_min, down, expect, say):
+def _poll_flow(fid, interval, stall_min, down, expect, say, loops=None, loop_stop=True):
     def give_up(why):
         notify("secstack", f"Flow {fid}: watcher stopped ({why})" + ("; running secstack down" if down else ""))
         say(f"giving up: {why}")
         return 1
 
     last_total, last_change, stall_sent, quiet_polls, errors = None, time.time(), False, 0, 0
-    say(f"watching flow {fid} (poll {interval}s, stall alert {stall_min} min, down={down})")
+    loop_sent = False
+    loops = loops or LoopCheck(0, 0)
+    say(f"watching flow {fid} (poll {interval}s, stall alert {stall_min} min, down={down}, "
+        + (f"loop check {loops.floor}/{loops.cap} min, {'stop' if loop_stop else 'alert'})" if loops.floor
+           else "loop check off)"))
     while True:
         try:
             d = api("GET", f"/flows/{fid}")
@@ -1113,9 +1184,37 @@ def _poll_flow(fid, interval, stall_min, down, expect, say):
                 notify("secstack", f"Flow {fid}: no new messages for {idle_min:.0f} min (possible stall)")
                 say("stall alert sent")
                 stall_sent = True
+            if st == "running" and not loop_sent:
+                loop_sent = _loop_poll(fid, loops, loop_stop, say)
         if errors >= 30:
             return give_up(f"pentagi didn't answer {errors} polls in a row")
         time.sleep(max(1, interval))   # 0 would be a busy loop, and a negative interval raises
+
+
+def _loop_poll(fid, loops, loop_stop, say):
+    """One loop check. True once it has acted (alert sent, flow stopped or the stop failed), so it acts once.
+    A check that can't read the logs is skipped, never fatal: the watcher's main job is the report."""
+    try:
+        rows = recent_rows(fid)
+        why = loops.check(rows, time.time()) if rows is not None else None
+    except Exception as e:
+        say(f"loop check skipped: {type(e).__name__}")
+        return False
+    if not why:
+        return False
+    if not loop_stop:
+        notify("secstack", f"Flow {fid} looks stuck in a loop: {why}")
+        say(f"loop alert sent: {why}")
+        return True
+    try:
+        api("PUT", f"/flows/{fid}", json={"action": "stop"})   # the flow goes to waiting; the watcher then reports
+    except Exception as e:
+        notify("secstack", f"Flow {fid} looks stuck in a loop ({why}), but stopping it failed")
+        say(f"loop detected ({why}); stop failed: {type(e).__name__}")
+        return True
+    notify("secstack", f"Flow {fid} stopped: stuck in a loop ({why})")
+    say(f"loop detected, flow stopped: {why}")
+    return True
 
 
 # ---------------------------------------------------------------- benchmark
@@ -1485,6 +1584,17 @@ def _at_least_one(v):
     return n
 
 
+def _zero_or_more(v):
+    """argparse type: a whole number of 0 or more (0 turns the loop check off)."""
+    try:
+        n = int(v)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"{v!r} isn't a whole number of 0 or more")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1493,6 +1603,11 @@ def main():
     s = sub.add_parser("watch"); s.add_argument("flow", type=int); s.add_argument("--down", action="store_true")
     s.add_argument("--interval", type=_at_least_one, default=60, help="seconds between polls (1 or more)")
     s.add_argument("--stall", type=_at_least_one, default=45, help="minutes without messages before an alert")
+    s.add_argument("--loop", type=_zero_or_more, default=45,
+                   help="minutes on one subtask, with repeating results, before the flow counts as looping (0 = off)")
+    s.add_argument("--loop-cap", type=_at_least_one, default=120,
+                   help="minutes on one subtask after which the flow counts as looping whatever it does")
+    s.add_argument("--loop-alert-only", action="store_true", help="on a loop, notify but don't stop the flow")
     s.add_argument("--expect", default="", help=expect_help)
     s = sub.add_parser("verify-cve"); s.add_argument("files", nargs="+"); s.add_argument("--expect", default="", help=expect_help)
     s = sub.add_parser("bench"); s.add_argument("--backend", choices=["ollama", "openai"], required=True)
@@ -1529,7 +1644,7 @@ def _dispatch(a):
     if a.cmd == "report":
         report(a.flow, a.expect)
     elif a.cmd == "watch":
-        return watch(a.flow, a.interval, a.stall, a.down, a.expect)
+        return watch(a.flow, a.interval, a.stall, a.down, a.expect, a.loop, a.loop_cap, not a.loop_alert_only)
     elif a.cmd == "verify-cve":
         md, _ = verify_cves([pathlib.Path(f).read_text(errors="ignore") for f in a.files], a.expect)
         print(md)
