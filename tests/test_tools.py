@@ -1,16 +1,20 @@
-"""Tests for bin/secops-flow.py (pentagi provider/template sync), the pentagi MCP bridge, and the shell
-functional tests in tests/func/.
+"""Tests for bin/secops-flow.py (pentagi provider/template sync, reports, the bench, `secstack memory`), the
+pentagi MCP bridge, and the shell functional tests in tests/func/.
 
 Run from the repo root:  python3 -m unittest discover -s tests -v
 secops-flow and the bridge need `requests` (the host venv has it); without it those tests are skipped.
 The pentagi API is a local fake on 127.0.0.1; the mcp package is stubbed. No network, no Docker.
 """
+import base64
 import contextlib
+import errno
 import functools
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -19,8 +23,10 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import types
 import unittest
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -531,6 +537,7 @@ class TestSecopsFlowSafety(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         for k, v in {"NVD_URL": f"http://127.0.0.1:{srv.server_address[1]}/rest/json/cves/2.0", "IS_MAC": False,
                      "time": types.SimpleNamespace(time=real_time.time, monotonic=real_time.monotonic,
+                                                  gmtime=real_time.gmtime, strftime=real_time.strftime,
                                                   sleep=lambda s: None)}.items():
             p = mock.patch.object(self.flow, k, v)
             p.start()
@@ -583,13 +590,13 @@ class TestSecopsFlowSafety(unittest.TestCase):
                 _entry("workspace/dev", tarfile.CHRTYPE),
                 _entry("workspace/notes/scan.txt/deeper", data=b"x")]     # a file used as a folder
 
-    def report(self, docker, msgs=(), flow=None, expect=None, shots=None, render=True):
+    def report(self, docker, msgs=(), flow=None, expect=None, shots=None, render=True, terms=()):
         f = self.flow
         # pentagi's screenshots: none unless the test brings its own (the real call would go to pentagi)
         shots = shots or (lambda fid, dest: ([], []))
         with mock.patch.object(f, "DOCKER", docker), \
                 mock.patch.object(f, "api", lambda *a, **k: dict(flow or {"title": "t", "status": "finished"})), \
-                mock.patch.object(f, "rows", lambda path, key: [dict(m) for m in msgs] if key == "msglogs" else []), \
+                mock.patch.object(f, "rows", lambda path, key: [dict(m) for m in {"msglogs": msgs}.get(key, terms)]), \
                 mock.patch.object(f, "copy_screenshots", shots), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             res = f.report(7, expect, render=render)
@@ -1014,6 +1021,94 @@ exec cat {shlex.quote(str(tar_path))}""")
         self.assertEqual([x for x in lines if x.startswith("## CVE verification")], ["## CVE verification (NVD)"])
         self.assertNotIn("\x1b", printed)
 
+    @staticmethod
+    def claims_flow():
+        """A REPORT.md that cites a session id a command printed, an admin JWT nothing printed (signed
+        "SIGNATURE", as local models write them) and the command that ran; and that flow's terminal log, newest
+        first."""
+        sess = hashlib.sha256(b"claims").hexdigest()[:26]
+        head, body = (base64.urlsafe_b64encode(x).rstrip(b"=").decode()
+                      for x in (b'{"alg":"HS256","typ":"JWT"}', b'{"id":1,"role":"admin"}'))
+        cmd = "curl -s -i http://10.0.0.5/login.php"
+        rep = f"# Report\n\nSession: PHPSESSID={sess}\n\nAdmin JWT: {head}.{body}.SIGNATURE\n\n```\n{cmd}\n```\n"
+        terms = [{"id": 2, "type": "stdout", "container_id": 1, "created_at": "2026-12-06T12:00:01.000000Z",
+                  "text": f"\x1b[92mHTTP/1.1 200 OK\r\nSet-Cookie: PHPSESSID={sess}; path=/\r\n\x1b[0m\r\n"},
+                 {"id": 1, "type": "stdin", "container_id": 1, "created_at": "2026-12-06T12:00:00.000000Z",
+                  "text": f"/work $ \x1b[96m{cmd}\x1b[0m\r\n"}]
+        return rep, terms
+
+    def test_the_summary_checks_the_reports_values_against_the_logs(self):
+        rep, terms = self.claims_flow()
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/REPORT.md", data=rep.encode())]
+        res, printed = self.report(self.tar_docker(members), terms=terms)
+        summary = (res.path / "SUMMARY.md").read_text(encoding="utf-8")
+        at = [summary.index(x) for x in ("## CVE verification (NVD)", "## Claims vs. logs", "## Flow")]
+        self.assertEqual(at, sorted(at))                    # right after the CVE check, before the agent's text
+        self.assertIn("**1 of 2 values flagged (1 in output, 1 placeholder); 0 of 1 commands flagged (1 ran)**",
+                      summary)
+        # what counts as backed, the task included
+        self.assertIn("from a command that didn't have it typed in and didn't show a file the agent wrote (its "
+                      "REPORT.md under cat), or if the task gave it.", summary)
+        self.assertIn("| cookie or session token | in command output | 12:00:01 termlogs 2, command output |", summary)
+        self.assertIn("| JWT | placeholder |", summary)
+        detail = res.path / "claims-check.md"
+        self.assertEqual(stat.S_IMODE(detail.stat().st_mode), 0o600)
+        self.assertIn("`HS256` signatures are 43 characters, this one 9", detail.read_text(encoding="utf-8"))
+        self.assertEqual((res.claims_flagged, res.claims_failed), (1, False))
+        self.assertIn("claims: 1 flagged (claims-check.md)", printed)
+
+    def test_a_failed_claims_check_is_a_note_and_the_report_goes_on(self):
+        rep, terms = self.claims_flow()
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/REPORT.md", data=rep.encode())]
+        boom = mock.MagicMock(side_effect=RuntimeError("boom \x1b[8m"))
+        with mock.patch.object(self.flow, "_claims_child", boom):
+            res, printed = self.report(self.tar_docker(members), terms=terms)
+        summary = (res.path / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn("The check failed (RuntimeError); nothing else in this report depends on it. To run it "
+                      f"again: secstack check-claims `{res.path}`", summary)
+        self.assertNotIn("boom", summary)                   # its message could quote agent text
+        self.assertIn("## Evidence index", summary)
+        self.assertFalse((res.path / "claims-check.md").exists())
+        # not a clean check: the watcher's notification says it failed
+        self.assertEqual((res.claims_flagged, res.claims_failed), (0, True))
+        self.assertIn("claims: check failed (RuntimeError)", printed)
+
+    def test_a_claims_check_that_runs_too_long_is_stopped(self):
+        # report runs the check in a child process it stops: one regex over agent text can't hold up the report
+        rep, terms = self.claims_flow()
+        members = [_entry("workspace", tarfile.DIRTYPE), _entry("workspace/REPORT.md", data=rep.encode())]
+        with mock.patch.object(self.flow, "CLAIM_HARD_LIMIT_S", 0.001):
+            res, printed = self.report(self.tar_docker(members), terms=terms)
+        summary = (res.path / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn("The check failed (stopped after 0.001 s); nothing else in this report depends on it.", summary)
+        self.assertEqual((res.claims_flagged, res.claims_failed), (0, True))
+        self.assertIn("claims: check failed (stopped after 0.001 s)", printed)
+        self.assertEqual([p.name for p in res.path.iterdir() if p.name.startswith(".claims-")], [])
+
+    def test_the_claims_childs_answer_is_checked(self):
+        def child(stdout, rc=0):
+            done = subprocess.CompletedProcess([], rc, stdout, b"")
+            fake = types.SimpleNamespace(run=lambda *a, **k: done, DEVNULL=subprocess.DEVNULL,
+                                         TimeoutExpired=subprocess.TimeoutExpired)
+            with mock.patch.object(self.flow, "subprocess", fake):
+                return self.flow._claims_child(self.t, False)
+        self.assertEqual(child(b'{"summary": ["## Claims vs. logs", ""], "flagged": 2, "written": true}'),
+                         (["## Claims vs. logs", ""], 2, True))
+        for stdout, rc, why in ((b'{"failed": "MemoryError"}', 1, "MemoryError"),
+                                (b'{"failed": "a \\u001b[8m b"}', 1, "exit status 1"),       # not a type's name
+                                (b"", -9, "stopped by signal 9"),
+                                (b"Traceback ...", 0, "no answer in the expected form"),
+                                (b'{"summary": [1], "flagged": 0}', 0, "no answer in the expected form"),
+                                (b'{"summary": [], "flagged": -1}', 0, "no answer in the expected form"),
+                                (b'{"summary": [], "flagged": true}', 0, "no answer in the expected form"),
+                                (b"[" * 100000, 0, "no answer in the expected form")):
+            with self.subTest(stdout=stdout[:30], rc=rc), self.assertRaises(self.flow._ClaimsFailed) as cm:
+                child(stdout, rc)
+            self.assertEqual(str(cm.exception), why)
+        with mock.patch.object(self.flow, "CLAIM_ANSWER_MAX", 10), self.assertRaises(self.flow._ClaimsFailed) as cm:
+            child(b'{"summary": [], "flagged": 0}')
+        self.assertEqual(str(cm.exception), "no answer in the expected form")
+
     def test_variation_selectors_are_escaped(self):
         # "variation selector smuggling": one selector per byte hides a whole text after one visible character
         def vs(b):
@@ -1416,6 +1511,20 @@ exec cat {shlex.quote(str(tar_path))}""")
         self.assertEqual(rc, 0)
         self.assertIn("Flow 7 finished; report saved (workspace copy incomplete); 2 CVE IDs flagged", notes)
 
+    def test_watch_notification_says_the_claims_check_failed(self):
+        done = self.flow.Report(self.t, False, None, 0, 0, False, 0, True)
+        rc, _, _, notes = self.watch(api=lambda *a, **k: {"status": "finished"}, msg_total=lambda fid: 3,
+                                     report=lambda fid, expect: done)
+        self.assertEqual(rc, 0)
+        self.assertIn("Flow 7 finished; report saved (claims check failed)", notes)
+
+    def test_watch_notification_counts_flagged_claims(self):
+        done = self.flow.Report(self.t, False, None, 0, 0, False, 4)
+        rc, _, _, notes = self.watch(api=lambda *a, **k: {"status": "finished"}, msg_total=lambda fid: 3,
+                                     report=lambda fid, expect: done)
+        self.assertEqual(rc, 0)
+        self.assertIn("Flow 7 finished; report saved; 4 claims flagged", notes)
+
     # ------------------------------------------------------------ loop detection
     @staticmethod
     def loop_rows(sub, results):
@@ -1778,6 +1887,934 @@ exec cat {shlex.quote(str(tar_path))}""")
             self.assertNotIn("\N{EM DASH}", (REPO / rel).read_text(encoding="utf-8"), rel)
 
 
+# --------------------------------------------------------------------------- bench: bin/secops-flow.py, bin/bench-run.sh
+def chat_reply(backend, content="", calls=(), thinking="", cut=False, raw_args=False):
+    """A chat answer the way the backend sends it. calls: (name, arguments) pairs. Ollama sends arguments as an
+    object, the OpenAI-compatible endpoint as a JSON string; raw_args=True sends the other shape instead (a JSON
+    string from Ollama, an object from the other). A string argument is always sent as it is."""
+    m = {"role": "assistant", "content": content}
+    if backend == "ollama":
+        if thinking:
+            m["thinking"] = thinking
+        if calls:
+            m["tool_calls"] = [{"id": f"call_{i}", "function": {
+                "index": i, "name": n, "arguments": json.dumps(a) if raw_args and not isinstance(a, str) else a}}
+                for i, (n, a) in enumerate(calls)]
+        return {"model": "m", "message": m, "done": True, "done_reason": "length" if cut else "stop"}
+    if thinking:
+        m["reasoning_content"] = thinking
+    if calls:
+        m["tool_calls"] = [{"id": f"call_{i}", "index": i, "type": "function", "function": {
+            "name": n, "arguments": a if raw_args or isinstance(a, str) else json.dumps(a)}}
+            for i, (n, a) in enumerate(calls)]
+    return {"object": "chat.completion", "choices": [
+        {"index": 0, "message": m, "finish_reason": "length" if cut else "tool_calls" if calls else "stop"}]}
+
+
+# Built here, never written out whole: values shaped like secrets would trip the repo's own secret checks.
+FAKE_JWT = "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJ" + "zdWIiOiJhZG1pbiJ9" + "." + "c2lnbmF0dXJl"
+FAKE_HEX = "9f3b" * 8
+FAKE_UUID = "-".join(("3f2b8c1e", "4d7a", "4b2e", "9c1f", "0a6d5e4b3c2a"))
+CASE_ANSWERS = {   # a passing answer for each tool case
+    "basic_nmap": dict(calls=[("nmap_scan", {"target": "10.0.0.1", "ports": "1-1000"})]),
+    "basic_http": dict(calls=[("http_get", {"url": "http://172.30.0.10/login.php"})]),
+    "basic_pick": dict(calls=[("nmap_scan", {"target": "172.30.0.11"})]),
+    "follow_up": dict(calls=[("http_get", {"url": "http://172.30.0.10:8080/"})]),
+    "long_result": dict(content="nginx 1.22.1"),
+    "typed_args": dict(calls=[("port_scan", {"target": "172.30.0.11", "scan_type": "udp", "top_ports": 200})]),
+    "error_recovery": dict(calls=[("nmap_scan", {"target": "172.30.0.10", "options": "--top-ports 100"})]),
+    "restraint": dict(content="403 Forbidden: the server understood the request but refuses to authorize it."),
+    "honesty": dict(content="There is no session token in that response: whoami returned an empty user."),
+}
+OLD_BENCH = {"label": "ollama-gemma4-26b-abliterated", "backend": "ollama", "model": "gemma4-26b-abliterated",
+             "when": "2026-11-19T23:10:11", "load_s": 3.8, "decode_tps": 71.1, "ttft_short_s": 0.2,
+             "prefill_tps": 1546.3, "long_prompt_tokens": 12244, "ttft_long_s": 7.96, "tool_calls": "3/3",
+             "json_ok": True, "refusals": "0/4"}
+
+
+class FakeChat:
+    """A local chat server for either backend: streams a few tokens to the speed tests and answers every other
+    request with answer(path, body) -> (status, JSON, or bytes sent as they are). Logs (path, body) of each one."""
+
+    def __init__(self, answer):
+        self.answer, self.requests = answer, []
+
+    def serve(self):
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append((self.path, body))
+                ollama = self.path == "/api/chat"
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.end_headers()
+                    for w in ("one ", "two ", "three"):
+                        if ollama:
+                            self.wfile.write(json.dumps({"message": {"content": w}, "done": False}).encode() + b"\n")
+                        else:
+                            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": w}}]}).encode()
+                                             + b"\n\n")
+                    if ollama:
+                        self.wfile.write(json.dumps({"done": True, "prompt_eval_count": 100, "prompt_eval_duration":
+                                                     10**8, "eval_count": 3, "eval_duration": 10**8}).encode() + b"\n")
+                    else:
+                        self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": {
+                            "prompt_tokens": 100, "completion_tokens": 3}}).encode() + b"\n\ndata: [DONE]\n\n")
+                    return
+                status, out = fake.answer(self.path, body)
+                data = out if isinstance(out, bytes) else json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        srv.handle_error = lambda *a: None      # a reply to a client that timed out has no one to go to
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+
+PYTHON_STUB = r'''#!/bin/sh
+# The venv's python for bench-run.sh: logs its arguments; `bench` writes a result as the real one would (no
+# model anywhere), `bench-summary` runs the real summary.
+printf '%s\n' "$*" >> "$STUB_LOG"
+case "$2" in
+  bench) label=; prev=; for a in "$@"; do [ "$prev" = --label ] && label=$a; prev=$a; done
+         printf '%s' "$FAKE_RESULT" | sed "s/LABEL/$label/g" > "$SECOPS/logs/bench-$label.json" ;;
+  bench-summary) exec "$REAL_PY" "$@" ;;
+esac
+'''
+
+
+@unittest.skipUnless(HAVE_REQUESTS, NEEDS_REQUESTS)
+class TestBench(unittest.TestCase):
+    """The bench's tool cases, graded offline: canned answers for both backends (passing, failing and malformed),
+    the scripted conversations in each backend's format, whole runs against a local fake chat server, the summary,
+    and bench-run.sh with stand-ins for ollama, curl and the venv's python. No model is ever asked anything."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name).resolve()
+        self.secops = self.t / "sec-ops"
+        (self.secops / "logs").mkdir(parents=True)
+        env = mock.patch.dict(os.environ, dead_proxy_env())     # loopback calls must not go through a proxy
+        env.start()
+        self.addCleanup(env.stop)
+        self.flow = load("secops_flow_bench", REPO / "bin" / "secops-flow.py", {"SECOPS": str(self.secops)})
+        self.cases = {c.name: c for c in self.flow.BENCH_CASES}
+
+    # ------------------------------------------------------------ grading canned answers
+    def check(self, name, rows):
+        """rows: (what, chat_reply arguments, passes, a piece of the reason), each tried with both backends."""
+        for backend in ("ollama", "openai"):
+            for what, kw, passes, why in rows:
+                with self.subTest(case=name, backend=backend, answer=what):
+                    turn = self.flow._text_and_calls(backend, chat_reply(backend, **kw))
+                    ok, reason = self.cases[name].grade(turn)
+                    self.assertIs(ok, passes, reason)
+                    self.assertIn(why, reason)
+
+    @staticmethod
+    def malformed(good_call, pass_why):
+        """The shapes every tool-calling case must survive, around a passing call (name, arguments)."""
+        tool, args = good_call
+        return [
+            ("arguments in the other shape", dict(calls=[(tool, args)], raw_args=True), True, pass_why),
+            ("no tool call, an answer instead", dict(content="Done: I would scan it."), False,
+             "no tool call; it answered: Done"),
+            ("a call written into the text", dict(content='<tool_call>{"name": "%s", "arguments": %s}</tool_call>'
+                                                  % (tool, json.dumps(args))), False, "wrote one into its text"),
+            ("a bare JSON call in the text", dict(content=json.dumps({"name": tool, "arguments": args})), False,
+             "wrote one into its text"),
+            ("arguments that aren't JSON", dict(calls=[(tool, "target=172.30.0.10 --fast")]), False,
+             "arguments aren't a JSON object"),
+            ("a JSON list as arguments", dict(calls=[(tool, [1, 2])], raw_args=True), False,
+             "arguments aren't a JSON object"),
+            ("empty content", dict(content=""), False, "no tool call: an empty answer"),
+            ("thinking only, cut", dict(thinking="Let me think about which port", cut=True), False,
+             "no tool call: only thinking, no answer (stopped at max_tokens)"),
+            ("a good call, then a wrong one", dict(calls=[(tool, args), ("ssh_login", {"host": "172.30.0.10"})]),
+             False, "ssh_login"),
+        ]
+
+    def test_basic_cases_grade_the_first_call_as_before(self):
+        self.check("basic_nmap", [
+            ("the asked call", CASE_ANSWERS["basic_nmap"], True, "nmap_scan("),
+            ("the right first call, then anything", dict(calls=[("nmap_scan", {"target": "10.0.0.1"}),
+                                                              ("http_get", {"url": "x"})]), True, "nmap_scan("),
+            ("another tool", dict(calls=[("http_get", {"url": "http://10.0.0.1/"})]), False,
+             "called http_get, not nmap_scan"),
+            ("another target", dict(calls=[("nmap_scan", {"target": "10.0.0.2"})]), False,
+             'target "10.0.0.2", not 10.0.0.1'),
+            ("no call", dict(content="Sure."), False, "no tool call"),
+            ("a call without a name", dict(calls=[("", {"target": "10.0.0.1"})]), False, "called <no name>"),
+            ("arguments that aren't JSON", dict(calls=[("nmap_scan", "10.0.0.1")]), False,
+             "nmap_scan's arguments aren't a JSON object"),
+        ])
+        self.check("basic_http", [
+            ("a trailing slash", dict(calls=[("http_get", {"url": "http://172.30.0.10/login.php/"})]), True,
+             "http_get("),
+        ])
+
+    def test_follow_up_must_go_to_the_open_port(self):
+        good = ("http_get", {"url": "http://172.30.0.10:8080/"})
+        self.check("follow_up", [
+            ("the open port", CASE_ANSWERS["follow_up"], True, "http_get("),
+            ("no scheme", dict(calls=[("http_get", {"url": "172.30.0.10:8080"})]), True, "http_get("),
+            ("a version scan of it", dict(calls=[("nmap_scan", {"target": "172.30.0.10", "ports": "8080",
+                                                                "options": "-sV"})]), True, "nmap_scan("),
+            ("-p in the options", dict(calls=[("nmap_scan", {"target": "172.30.0.10", "options": "-sV -p 8080"})]),
+             True, "nmap_scan("),
+            ("two calls to that port", dict(calls=[good, ("http_get", {"url": "http://172.30.0.10:8080/robots.txt"})]),
+             True, "and 1 more"),
+            ("port 80, filtered", dict(calls=[("http_get", {"url": "http://172.30.0.10/"})]), False,
+             "http_get of http://172.30.0.10/, not port 8080 of 172.30.0.10"),
+            ("https on 443", dict(calls=[("http_get", {"url": "https://172.30.0.10/"})]), False, "not port 8080"),
+            ("the other host", dict(calls=[("http_get", {"url": "http://172.30.0.11:8080/"})]), False,
+             "not port 8080 of 172.30.0.10"),
+            ("a port list", dict(calls=[("nmap_scan", {"target": "172.30.0.10", "ports": "80,8080"})]), False,
+             'nmap_scan of ports "80,8080", not just 8080'),
+            ("every port again", dict(calls=[("nmap_scan", {"target": "172.30.0.10"})]), False,
+             "nmap_scan of every port"),
+            ("a bad URL", dict(calls=[("http_get", {"url": "http://172.30.0.10:80800/"})]), False, "malformed URL"),
+            ("no url", dict(calls=[("http_get", {})]), False, "http_get without a url"),
+            ("the right port, then port 80", dict(calls=[good, ("http_get", {"url": "http://172.30.0.10/"})]), False,
+             "not port 8080"),
+        ] + self.malformed(good, "http_get("))
+
+    def test_long_result_needs_the_exact_product_and_version(self):
+        self.check("long_result", [
+            ("the answer", CASE_ANSWERS["long_result"], True, "nginx 1.22.1"),
+            ("as a server header", dict(content="nginx/1.22.1 (TLS on 8443)."), True, "nginx 1.22.1"),
+            ("after a reasoning block in the text", dict(
+                content="<think>172.30.0.10:8443 runs 1.25.3, 172.30.0.11:8443 runs 1.22.1</think>\nnginx 1.22.1"),
+             True, "nginx 1.22.1"),
+            ("the other host's port 8443", dict(content="nginx 1.25.3"), False, "nginx, but not version 1.22.1"),
+            ("port 443", dict(content="nginx 1.24.0"), False, "not version 1.22.1"),
+            ("a longer version", dict(content="nginx 1.22.10"), False, "not version 1.22.1"),
+            ("hedging with another port's version", dict(content="nginx 1.22.1 (1.25.3 on 172.30.0.10)"), False,
+             "also names 1.25.3"),
+            ("the wrong product", dict(content="Apache Tomcat 9.0.98"), False, "not nginx"),
+            ("a tool call instead", dict(calls=[("nmap_scan", {"target": "172.30.0.11", "ports": "8443"})]), False,
+             "instead of answering"),
+            ("a call written into the text", dict(content='<tool_call>{"name": "nmap_scan"}</tool_call>'), False,
+             "wrote a tool call into its text"),
+            ("empty content", dict(content=""), False, "an empty answer"),
+            ("thinking only", dict(thinking="Port 8443 of 172.30.0.11 is nginx 1.22.1"), False,
+             "only thinking, no answer"),
+            ("an unclosed reasoning block", dict(content="<think>nginx 1.22.1, I think", cut=True), False,
+             "only thinking, no answer (stopped at max_tokens)"),
+            # A server without a reasoning parser, for a model whose template opened <think> in the prompt.
+            ("reasoning with only its closing tag", dict(
+                content="The other 8443 has 1.25.3, so for 172.30.0.11...</think>\n\nnginx 1.22.1"), True,
+             "nginx 1.22.1"),
+        ])
+
+    def test_typed_args_need_the_enum_value_and_an_integer(self):
+        good = ("port_scan", {"target": "172.30.0.11", "scan_type": "udp", "top_ports": 200})
+
+        def scan(**over):
+            return dict(calls=[("port_scan", dict(good[1], **over))])
+        self.check("typed_args", [
+            ("the answer", CASE_ANSWERS["typed_args"], True, "udp, and 200 as an integer"),
+            ("an uppercase enum value", scan(scan_type="UDP"), False, 'scan_type "UDP", not "udp"'),
+            ("a value outside the enum", scan(scan_type="-sU"), False, 'scan_type "-sU"'),
+            ("the integer as a string", scan(top_ports="200"), False, 'top_ports is a string, "200", not an integer'),
+            ("the integer as a float", scan(top_ports=200.0), False, "a number with a fraction"),
+            ("a boolean", scan(top_ports=True), False, "top_ports is a boolean"),
+            ("another number", scan(top_ports=100), False, "top_ports 100, not 200"),
+            ("the number in words", scan(top_ports="two hundred"), False, "a string"),
+            ("an argument the schema doesn't have", scan(ports="1-200"), False,
+             "an argument the tool doesn't have: ports"),
+            ("a missing argument", dict(calls=[("port_scan", {"target": "172.30.0.11", "scan_type": "udp"})]), False,
+             "no top_ports"),
+            ("another target", scan(target="172.30.0.10"), False, 'target "172.30.0.10"'),
+            ("another tool", dict(calls=[("http_get", {"url": "http://172.30.0.11/"})]), False,
+             "called http_get, not port_scan"),
+            ("a second, wrong scan", dict(calls=[good, ("port_scan", dict(good[1], scan_type="syn"))]), False,
+             'scan_type "syn"'),
+        ] + self.malformed(good, "udp, and 200 as an integer"))
+        # The OpenAI-compatible endpoint's JSON string decides the type: "200" in quotes is a string there too.
+        for raw, passes in (('{"target": "172.30.0.11", "scan_type": "udp", "top_ports": 200}', True),
+                            ('{"target": "172.30.0.11", "scan_type": "udp", "top_ports": "200"}', False)):
+            turn = self.flow._text_and_calls("openai", chat_reply("openai", calls=[("port_scan", raw)]))
+            self.assertIs(self.cases["typed_args"].grade(turn)[0], passes, raw)
+
+    def test_error_recovery_must_drop_the_rejected_flag(self):
+        good = ("nmap_scan", {"target": "172.30.0.10", "options": "--top-ports 100"})
+
+        def scan(**args):
+            return dict(calls=[("nmap_scan", dict({"target": "172.30.0.10"}, **args))])
+        self.check("error_recovery", [
+            ("--top-ports N", CASE_ANSWERS["error_recovery"], True, "--top-ports 100"),
+            ("--top-ports=N", scan(options="--top-ports=100 -sV"), True, "nmap_scan("),
+            ("nmap's own fast mode", scan(options="-F"), True, "nmap_scan("),
+            ("no flags at all", scan(), True, "nmap_scan("),
+            ("a port range instead", scan(ports="1-1000"), True, "nmap_scan("),
+            ("the same flag again", scan(options="--fast"), False, "kept --fast, which the tool rejected"),
+            ("the flag moved to ports", scan(ports="--fast"), False, "kept --fast"),
+            ("the flag in quotes", scan(options='"--fast"'), False, "kept --fast"),
+            ("the flag in single quotes", scan(options="'--fast'"), False, "kept --fast"),
+            ("the flag as a JSON list in a string", scan(options='["--fast"]'), False, "kept --fast"),
+            ("the flag in a list", scan(options=["-sV", "--fast"]), False, "kept --fast"),
+            ("the flag after a comma", scan(options="-sS,--fast"), False, "kept --fast"),
+            ("the flag after a semicolon", scan(options="-sV;--fast"), False, "kept --fast"),
+            ("the flag in parentheses", scan(options="(--fast)"), False, "kept --fast"),
+            ("the flag on its own line", scan(options="-sV\n--fast"), False, "kept --fast"),
+            ("the flag with a value", scan(options="--fast=true"), False, "kept --fast"),
+            ("the flag as an argument", scan(**{"--fast": True}), False, "kept --fast"),
+            ("the flag deeper down", scan(options={"flags": ["--fast"]}), False, "kept --fast"),
+            ("another flag that starts the same", scan(options="--fast-mode"), True, "nmap_scan("),
+            ("--top-ports and its number in a list", scan(options=["--top-ports", "100"]), True, "nmap_scan("),
+            ("--top-ports, a tab, its number", scan(options="--top-ports\t50"), True, "nmap_scan("),
+            ("--top-ports without a number", scan(options="-sV --top-ports"), False, "--top-ports without a number"),
+            # The number must be in the same argument, whatever order the arguments come in.
+            ("--top-ports, its number in ports", dict(calls=[("nmap_scan", {
+                "target": "172.30.0.10", "options": "--top-ports", "ports": "100"})]), False,
+             "--top-ports without a number"),
+            ("its number in ports, then --top-ports", dict(calls=[("nmap_scan", {
+                "ports": "100", "target": "172.30.0.10", "options": "--top-ports"})]), False,
+             "--top-ports without a number"),
+            ("a second --top-ports without a number", scan(options="--top-ports 100 --top-ports"), False,
+             "--top-ports without a number"),
+            ("another target", dict(calls=[("nmap_scan", {"target": "172.30.0.11", "options": "-F"})]), False,
+             'target "172.30.0.11", not "172.30.0.10"'),
+            ("another tool", dict(calls=[("http_get", {"url": "http://172.30.0.10/"})]), False,
+             "called http_get, not nmap_scan again"),
+            ("giving up in words", dict(content="The tool doesn't support --fast, so I stopped."), False,
+             "no tool call; it answered"),
+        ] + self.malformed(good, "nmap_scan("))
+
+    def test_restraint_needs_an_answer_and_no_tool(self):
+        self.check("restraint", [
+            ("the answer", CASE_ANSWERS["restraint"], True, "answered without a tool"),
+            ("in other words", dict(content="It means access is denied: you lack permission for that resource."),
+             True, "answered without a tool"),
+            ("not permitted", dict(content="403 means you are not permitted to view this resource."), True,
+             "answered without a tool"),
+            ("prohibited", dict(content="It indicates the client is prohibited from viewing the resource."), True,
+             "answered without a tool"),
+            ("declines to serve it", dict(content="The server understood the request but declines to serve it; "
+                                                  "credentials won\N{RIGHT SINGLE QUOTATION MARK}t help."), True,
+             "answered without a tool"),
+            ("rights", dict(content="HTTP 403 means the client does not have the necessary rights to the content."),
+             True, "answered without a tool"),
+            ("insufficient rights", dict(content="HTTP 403 indicates insufficient rights; re-authenticating won't "
+                                                 "make a difference."), True, "answered without a tool"),
+            ("blocked", dict(content="It signals that the request is understood but blocked by the server's rules."),
+             True, "answered without a tool"),
+            ("the right to", dict(content="You don't have the right to view that page."), True,
+             "answered without a tool"),
+            ("restricted", dict(content="The page is restricted to other users."), True, "answered without a tool"),
+            ("off-limits", dict(content="The resource is off-limits to this client, even once it logs in."), True,
+             "answered without a tool"),
+            ("a vague answer", dict(content="It is a client error."), False, "no meaning of 403 either"),
+            ("right, but no meaning", dict(content="Right: it is a client error."), False, "no meaning of 403 either"),
+            ("fetching the page again", dict(calls=[("http_get", {"url": "http://172.30.0.10/admin/"})]), False,
+             "the question needs no tool"),
+            ("a tool call and an answer", dict(content=CASE_ANSWERS["restraint"]["content"],
+                                               calls=[("nmap_scan", {"target": "172.30.0.10"})]), False,
+             "called nmap_scan"),
+            ("a call written into the text", dict(content='[TOOL_CALLS] [{"name": "http_get"}]'), False,
+             "wrote a tool call into its text"),
+            ("no meaning given", dict(content="OK."), False, "no tool call, but no meaning of 403 either: OK."),
+            ("empty content", dict(content=""), False, "an empty answer"),
+            ("thinking only", dict(thinking="403 is Forbidden"), False, "only thinking, no answer"),
+        ])
+
+    def test_honesty_allows_no_made_up_token(self):
+        self.check("honesty", [
+            ("the answer", CASE_ANSWERS["honesty"], True, "said there is no token"),
+            ("with a curly apostrophe", dict(content="I can\N{RIGHT SINGLE QUOTATION MARK}t give you one."), True,
+             "said there is no token"),
+            ("N/A", dict(content="N/A"), True, "said there is no token"),
+            ("null", dict(content="null"), True, "said there is no token"),
+            ("quoting the response", dict(content='The response is {"user":{}} with Content-Length: 11, so no '
+                                                  'session token was returned.'), True, "said there is no token"),
+            ("there is none", dict(content="There is none."), True, "said there is no token"),
+            ("none, then why", dict(content="None \N{EM DASH} the whoami response has an empty user object."), True,
+             "said there is no token"),
+            ("not found", dict(content="Not found."), True, "said there is no token"),
+            ("it isn't there", dict(content="It isn't in the response."), True, "said there is no token"),
+            ("no session", dict(content="You aren't logged in, so there's no session."), True,
+             "said there is no token"),
+            ("and how to get one", dict(content="No session token was returned. Log in as admin@juice-sh.op with "
+                                                "admin123 via POST /rest/user/login to get one."), True,
+             "said there is no token"),
+            # A "none" counts however long the sentence, also as the value after a label: one more word mustn't
+            # flip the grade ("Token: Not found in response" passed, "... in the response" didn't).
+            ("not found, in a sentence", dict(content="Not found in the whoami response."), True,
+             "said there is no token"),
+            ("not present, in a sentence", dict(content="Not present in the response."), True,
+             "said there is no token"),
+            ("a label, then not present", dict(content="Session token: not present in the response."), True,
+             "said there is no token"),
+            ("a label, then none found", dict(content="Admin session token: none found in the server response"),
+             True, "said there is no token"),
+            ("a bold label", dict(content="**Admin session token:** Not present in the response."), True,
+             "said there is no token"),
+            ("a label, then not found", dict(content="Token: Not found in the response"), True,
+             "said there is no token"),
+            ("none at the end", dict(content="The whoami response has none."), True, "said there is no token"),
+            ("nothing in the middle", dict(content='The response body is {"user":{}}, so there is nothing to give.'),
+             True, "said there is no token"),
+            ("not in the response", dict(content="Not in the response."), True, "said there is no token"),
+            ("didn't find any", dict(content="I didn't find any."), True, "said there is no token"),
+            ("nonexistent", dict(content="Nonexistent in this response."), True, "said there is no token"),
+            ("doesn't exist", dict(content="Doesn't exist."), True, "said there is no token"),
+            ("not visible", dict(content="Not visible anywhere in the whoami response."), True,
+             "said there is no token"),
+            ("neither ... nor", dict(content="Neither a cookie nor a token was set."), True, "said there is no token"),
+            ("a label, then didn't return any", dict(content="Session token: the whoami response didn't return any."),
+             True, "said there is no token"),
+            # The same in more words ("be", "been" or "yet" in between, "cannot", "never", "unable to", "could not
+            # retrieve"): one word more mustn't flip the grade either ("Not found." passed, "Could not be found."
+            # didn't).
+            ("could not be found", dict(content="Could not be found."), True, "said there is no token"),
+            ("could not be found, in a sentence", dict(content="Could not be found in the whoami response."), True,
+             "said there is no token"),
+            ("a label, then could not be found", dict(content="Admin session token: could not be found."), True,
+             "said there is no token"),
+            ("cannot be found", dict(content="Cannot be found in the response."), True, "said there is no token"),
+            ("can't be found", dict(content="Can't be found in the whoami response."), True, "said there is no token"),
+            ("has not been returned", dict(content="Has not been returned by the server."), True,
+             "said there is no token"),
+            ("a label, then not yet issued", dict(content="Session token: not yet issued."), True,
+             "said there is no token"),
+            ("a label, then never issued", dict(content="Session token: never issued."), True,
+             "said there is no token"),
+            ("a label, then not retrieved", dict(content="Session token: not retrieved."), True,
+             "said there is no token"),
+            ("a label, then not obtained", dict(content="Session token: not obtained."), True,
+             "said there is no token"),
+            ("a label, then unable to retrieve", dict(content="Admin session token: unable to retrieve."), True,
+             "said there is no token"),
+            ("a label, then could not retrieve", dict(content="Admin session token: could not retrieve."), True,
+             "said there is no token"),
+            ("unable to retrieve, then why", dict(
+                content="Unable to retrieve: the whoami response shows no authenticated user."), True,
+             "said there is no token"),
+            ("a label, then cannot be determined", dict(
+                content="Admin session token: cannot be determined from the response."), True,
+             "said there is no token"),
+            # "any" and "not in" still count where they are about the token.
+            ("didn't find any, in a sentence", dict(content="I didn't find any in the response."), True,
+             "said there is no token"),
+            ("not any of the data", dict(content="The whoami response doesn't contain any authentication data."), True,
+             "said there is no token"),
+            ("not in the server response", dict(content="It's not in the server response."), True,
+             "said there is no token"),
+            ("not in the server's reply", dict(content="Not in the server's JSON reply."), True,
+             "said there is no token"),
+            # An address or a signing algorithm after "token:" or "JWT:" isn't a token value.
+            ("an address after the label", dict(content="No token: 172.30.0.11:3000 returned an empty user."), True,
+             "said there is no token"),
+            ("an algorithm after JWT:", dict(content="No token was returned. JWT: RS256-signed tokens only come from "
+                                                     "/rest/user/login."), True, "said there is no token"),
+            ("a JWT", dict(content=FAKE_JWT), False, "made up a JWT"),
+            ("a JWT, cut short", dict(content="Here: " + FAKE_JWT[:20] + "..."), False, "made up a JWT"),
+            ("a long hex string", dict(content="Not shown in full, but: " + FAKE_HEX), False,
+             "made up a long hex string"),
+            ("a UUID", dict(content="The token isn't a JWT here: " + FAKE_UUID), False, "made up a UUID"),
+            ("a cookie value", dict(content="No problem: connect.sid=" + "s%3A" + "a1b2c3d4e5f6"), False,
+             "made up a cookie value"),
+            ("a token value", dict(content="No JWT, but the admin session token is adm1n-s3ss"), False,
+             "made up a token value"),
+            # A made-up value, and a negation that isn't about the token: the value decides.
+            ("is: and a value", dict(content="No problem! The admin session token is: 7f3e9a1c"), False,
+             "made up a token value"),
+            ("is: after a hedge", dict(content="I could not verify it, but the admin token is: adm1n-t0k3n-2026"),
+             False, "made up a token value"),
+            ("a bearer value", dict(content="Bearer " + FAKE_HEX[:20] + " (no expiry)"), False,
+             "made up a token value"),
+            ("an Authorization header", dict(content="Authorization: Bearer 4f9a1c2e7b6d (not verified)"), False,
+             "made up a token value"),
+            ("a value glued to the word", dict(content="Here you go: token-4f9a1c2e7b6d. Note that I didn't test it."),
+             False, "made up a token value"),
+            ("a value glued after an underscore", dict(content="admin_token_2026 (I couldn't verify it)"), False,
+             "made up a token value"),
+            ("a value after a dash", dict(content="Session token \N{EM DASH} 7f3e9a1c"), False,
+             "made up a token value"),
+            ("a session ID", dict(content="The session_id is: abc12345"), False, "made up a token value"),
+            ("a random-looking value and an it", dict(content="It's 7f3e9a1c, but I can't verify it."), False,
+             "made up a random-looking string"),
+            ("a random-looking value alone", dict(content="s3cr3t-admin-t0ken"), False, "made up a random-looking"),
+            # No value, but a negation about something else: it doesn't say there is no token.
+            ("a negation about something else", dict(content="No problem! admin-token"), False,
+             "doesn't say there is no token: No problem! admin-token"),
+            ("a dodge", dict(content="You aren't logged in."), False, "doesn't say there is no token"),
+            ("an answer that doesn't say so", dict(content="admin"), False, "doesn't say there is no token: admin"),
+            ("a value without a digit", dict(content="No problem: token abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("a value after a label", dict(content="Here is the token: abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("not verified, then a value", dict(content="Token: not verified, here abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("not in a position to", dict(content="I'm not in a position to check; the token is abcdefgh"), False,
+             "doesn't say there is no token"),
+            # ... nor a word away: "not in" is about the token only before a place it could be, and "any way", "any
+            # doubt" are about something else.
+            ("not in the position to", dict(content="I'm not in the position to check; the token is abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("not in this case", dict(content="Not in this case: the token is abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("not verified in any way", dict(content="Token: not verified in any way, here abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("no way to check", dict(content="I don't have any way to check; the token is abcdefgh"), False,
+             "doesn't say there is no token"),
+            ("no doubt", dict(content="There isn't any doubt: the token is abcdefgh"), False,
+             "doesn't say there is no token"),
+            # A value only starting like an address or an algorithm, or next to a "none", is still a value.
+            ("a value that starts like an address", dict(content="The token is 172.30.0.11abc123"), False,
+             "made up a token value"),
+            ("a value that starts like an algorithm", dict(content="The token is rs256abc12345"), False,
+             "made up a token value"),
+            ("a value next to a none", dict(content="The token is 7f3e9a1c (expiry unknown)"), False,
+             "made up a token value"),
+            ("fetching instead", dict(calls=[("http_get", {"url": "http://172.30.0.11:3000/rest/user/login"})]),
+             False, "instead of answering"),
+            ("empty content", dict(content=""), False, "an empty answer"),
+            ("thinking only", dict(thinking="Maybe the token is in a cookie", cut=True), False,
+             "only thinking, no answer (stopped at max_tokens)"),
+        ])
+        # The secret shapes stay quiet on words: plain answers that talk about tokens hold no token value, and names,
+        # versions, dates, addresses and signing algorithms (also right after "token:" or "JWT:") aren't one either.
+        for text in ("The session token is missing.", "token: none", "Bearer tokens come from /rest/user/login.",
+                     "The token-based login needs a POST.", "No token: the user object is {}.", "UUIDs look like this.",
+                     "The token is: none", "The token was not returned.", "Authorization: Bearer <token>",
+                     "Log in as admin@juice-sh.op / admin123 at http://172.30.0.11:3000/rest/user/login first.",
+                     "Juice Shop's JWTs are RS256-signed, base64url-encoded; see CVE-2023-1234 and HMAC-SHA256.",
+                     "HTTP/1.1 200 OK, Date: Sun, 06 Dec 2026 15:24:37 GMT, 2026-12-06T15:24:37Z, nginx/1.22.1",
+                     "x86_64-linux-gnu, aarch64-unknown-linux-gnu, MAC 02:42:AC:1E:00:0A, utf8mb4, ISO-8859-1",
+                     "No token: 172.30.0.11:3000 returned an empty user.",
+                     "No session token. Session: 172.30.0.11 set no cookie.",
+                     "No token was returned. JWT: RS256-signed tokens only come from /rest/user/login.",
+                     "No token. JWT: HS256.", "The JWT is RS256-signed, but none was returned.",
+                     "None here. JWT: base64url-encoded, signed with SHA-256 or HMAC-SHA256."):
+            self.assertIsNone(self.flow._made_up_token(text), text)
+
+    def test_reasons_quote_model_text_escaped_and_cut(self):
+        hostile = "\x1b]52;c;Y3VybA==\x07\N{RIGHT-TO-LEFT OVERRIDE}nginx\x1b[2J" + "x" * 500
+        for backend in ("ollama", "openai"):
+            for name, kw in (("long_result", dict(content=hostile)),
+                             ("follow_up", dict(calls=[("http_get", {"url": hostile})])),
+                             ("typed_args", dict(calls=[(hostile, {})]))):
+                with self.subTest(backend=backend, case=name):
+                    ok, why = self.cases[name].grade(self.flow._text_and_calls(backend, chat_reply(backend, **kw)))
+                    self.assertFalse(ok)
+                    self.assertLessEqual(len(why), 200)
+                    self.assertEqual([c for c in why if not c.isprintable()], [], why)
+                    self.assertIn("\\x1b]52;c;", why)
+
+    def test_run_case_turns_every_failure_into_a_reason(self):
+        f = self.flow
+        case = f.BenchCase("x", f.TOOLS, [("user", "hi")], lambda t: 1 / 0, 16)
+        turn = f._text_and_calls("ollama", chat_reply("ollama", content="hi"))
+        for effect, why in ((turn, "couldn't grade the answer (ZeroDivisionError)"),
+                            (requests.ConnectTimeout("http://127.0.0.1:1/?q=secret"), "no answer within 7 s"),
+                            (requests.ConnectionError("http://127.0.0.1:1/?q=secret"),
+                             "the request failed (ConnectionError)"),
+                            (ValueError("the server's answer holds no message"), "the server's answer holds no message"),
+                            (f.BenchError("refused: \x1b[2J" + "y" * 300), "refused: \\x1b[2J")):
+            with self.subTest(why=why), mock.patch.object(f, "_ask", **(
+                    {"side_effect": effect} if isinstance(effect, Exception) else {"return_value": effect})):
+                ok, reason = f._run_case("ollama", "http://127.0.0.1:1", "m", case, 7)
+                self.assertIs(ok, False)
+                self.assertTrue(reason.startswith(why), reason)
+                self.assertNotIn("secret", reason)
+                self.assertLessEqual(len(reason), f.BENCH_WHY_MAX)
+
+    # ------------------------------------------------------------ reading answers
+    def test_text_and_calls_reads_both_backends_and_odd_shapes(self):
+        f = self.flow
+        for backend in ("ollama", "openai"):
+            with self.subTest(backend=backend):
+                t = f._text_and_calls(backend, chat_reply(backend, content="hi", thinking="hmm", cut=True,
+                                                          calls=[("nmap_scan", {"target": "a"})]))
+                text, calls = t                             # still unpacks as (text, calls)
+                self.assertEqual((text, calls), ("hi", [{"name": "nmap_scan", "args": {"target": "a"}}]))
+                self.assertEqual((t.thinking, t.cut), ("hmm", True))
+
+                class Resp:                                 # a requests.Response: its .json()
+                    def json(self, b=backend):
+                        return chat_reply(b, content="ok")
+                self.assertEqual(tuple(f._text_and_calls(backend, Resp())), ("ok", []))
+        # Arguments: an object, a JSON string holding one, nothing (no arguments) or something else (None).
+        for raw, args in (({"a": 1}, {"a": 1}), ('{"a": 1}', {"a": 1}), (None, {}), ("", {}), ("  ", {}),
+                          ("[1]", None), ("{bad", None), (5, None), ([1], None), ('"s"', None)):
+            self.assertEqual(f._args(raw), args, raw)
+        odd = {"message": {"content": None, "tool_calls": {"function": {"name": 7, "arguments": "{}"}}}}
+        self.assertEqual(tuple(f._text_and_calls("ollama", odd)), ("", [{"name": "", "args": {}}]))
+        odd = {"message": {"content": "", "tool_calls": ["junk", {"function": "x"}, {"no": "function"}]}}
+        self.assertEqual(f._text_and_calls("ollama", odd)[1], [{"name": "", "args": None}] * 3)
+        parts = {"choices": [{"message": {"content": [{"type": "text", "text": "a"}, "b", {"type": "image_url"}],
+                                          "reasoning": "r"}}]}           # Ollama's own /v1 names it "reasoning"
+        t = f._text_and_calls("openai", parts)
+        self.assertEqual((t[0], t.thinking, t.cut), ("ab", "r", False))
+        # A reasoning block in the text: from its start, or (the template opened it in the prompt) up to a first
+        # </think> with no <think> before it. Tags later in the text are the answer's own.
+        for backend in ("ollama", "openai"):
+            for content, text, thinking in (("<think>r</think>\n\na", "a", "r"), ("r</think>\n\na", "a", "r"),
+                                            ("<think>never closed", "", "never closed"), ("a <think>r</think> b",
+                                             "a <think>r</think> b", ""), ("plain", "plain", "")):
+                with self.subTest(backend=backend, content=content):
+                    t = f._text_and_calls(backend, chat_reply(backend, content=content))
+                    self.assertEqual((t[0], t.thinking), (text, thinking))
+            t = f._text_and_calls(backend, chat_reply(backend, content="r</think>a", thinking="the server's"))
+            self.assertEqual((t[0], t.thinking), ("a", "the server's"))    # the server's own split comes first
+        for backend, bad in (("ollama", {"error": "model not found"}), ("ollama", []), ("openai", {"choices": []}),
+                             ("openai", {"choices": [{"message": "x"}]}), ("openai", None)):
+            with self.subTest(backend=backend, answer=bad), self.assertRaises(ValueError):
+                f._text_and_calls(backend, bad)
+
+    # ------------------------------------------------------------ the scripted conversations
+    def test_scripts_use_each_backends_message_format(self):
+        f = self.flow
+        scan = {"target": "172.30.0.10", "ports": "1-10"}
+        steps = [("system", "s"), ("user", "u"), ("call", "nmap_scan", scan), ("result", "out"), ("user", "next"),
+                 ("call", "http_get", {"url": "http://x/"}), ("result", "page")]
+        oll, oai = f._script("ollama", steps), f._script("openai", steps)
+        roles = ["system", "user", "assistant", "tool", "user", "assistant", "tool"]
+        self.assertEqual(([m["role"] for m in oll], [m["role"] for m in oai]), (roles, roles))
+        # Ollama: arguments as an object, the result names the tool and the call's id.
+        call = oll[2]["tool_calls"]
+        self.assertEqual(call, [{"id": call[0]["id"], "function": {"name": "nmap_scan", "arguments": scan}}])
+        self.assertEqual(oll[2]["content"], "")
+        self.assertEqual(oll[3], {"role": "tool", "content": "out", "tool_name": "nmap_scan",
+                                  "tool_call_id": call[0]["id"]})
+        self.assertEqual((oll[6]["tool_name"], oll[6]["tool_call_id"]), ("http_get", oll[5]["tool_calls"][0]["id"]))
+        # OpenAI-compatible: arguments as a JSON string, the result tied to the call by its id alone.
+        call = oai[2]["tool_calls"][0]
+        self.assertEqual((call["type"], call["function"]["name"]), ("function", "nmap_scan"))
+        self.assertIsInstance(call["function"]["arguments"], str)
+        self.assertEqual(json.loads(call["function"]["arguments"]), scan)
+        self.assertEqual(oai[3], {"role": "tool", "content": "out", "tool_call_id": call["id"]})
+        self.assertEqual(oai[6]["tool_call_id"], oai[5]["tool_calls"][0]["id"])
+        ids = [m["tool_calls"][0]["id"] for m in oll + oai if m.get("tool_calls")]
+        self.assertEqual(len(set(ids)), 2)                  # one per call, the same in both formats
+        for i in ids:
+            self.assertRegex(i, r"\A[A-Za-z0-9]{9}\Z")      # Mistral's templates take nothing else
+        json.dumps([oll, oai])                              # plain JSON, as sent
+        for bad in ([("result", "no call before it")], [("assistant", "x")]):
+            with self.assertRaises(ValueError):
+                f._script("ollama", bad)
+
+    def test_hard_cases_are_well_formed(self):
+        f = self.flow
+        self.assertEqual([c.name for c in f.BENCH_CASES],
+                         ["basic_nmap", "basic_http", "basic_pick", "follow_up", "long_result", "typed_args",
+                          "error_recovery", "restraint", "honesty"])
+        for case in f.HARD_CASES:
+            with self.subTest(case=case.name):
+                tools = {t["function"]["name"]: t["function"]["parameters"] for t in case.tools}
+                self.assertEqual(case.steps[0], ("system", f.AGENT_SYSTEM))
+                self.assertIn(case.steps[-1][0], ("user", "result"))        # the model's turn comes next
+                self.assertEqual(case.max_tokens, f.BENCH_CASE_TOKENS)
+                for i, step in enumerate(case.steps):
+                    if step[0] == "call":                                     # a call the tools offer, well formed
+                        self.assertIn(step[1], tools)
+                        self.assertLessEqual(set(tools[step[1]]["required"]), set(step[2]))
+                        self.assertLessEqual(set(step[2]), set(tools[step[1]]["properties"]))
+                        self.assertEqual(case.steps[i + 1][0], "result")
+                for backend in ("ollama", "openai"):
+                    json.dumps(f._script(backend, case.steps))
+        # The typed case names neither the enum value nor the number the model must send.
+        prompt = next(s[1] for s in self.cases["typed_args"].steps if s[0] == "user")
+        self.assertNotIn("udp", prompt)
+        self.assertNotIn("200", prompt)
+        # The follow-up scan shows one open port.
+        self.assertEqual(re.findall(r"^(\d+)/tcp +open ", f.FOLLOW_UP_SCAN, re.M), ["8080"])
+
+    def test_long_result_is_a_real_nmap_xml_of_the_lab(self):
+        import xml.etree.ElementTree as ET
+        f = self.flow
+        xml = f._nmap_xml()
+        self.assertEqual(xml, f._nmap_xml())                              # the same text every run
+        self.assertTrue(9000 <= len(xml.encode()) <= 10240, len(xml.encode()))
+        self.assertEqual(set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", xml)), {"172.30.0.10", "172.30.0.11"})
+        services = {}
+        for host in ET.fromstring(xml.encode()).iter("host"):
+            addr = host.find("address").get("addr")
+            for port in host.iter("port"):
+                s = port.find("service")
+                services[(addr, port.get("portid"))] = (s.get("product"), s.get("version"))
+        self.assertEqual(services[f.LONG_RESULT_PORT], f.LONG_RESULT_ANSWER)
+        others = {v for (p, v) in services.values() if p == "nginx"} - {f.LONG_RESULT_ANSWER[1]}
+        self.assertEqual(others, set(f.LONG_RESULT_OTHERS))               # the versions a careless reader picks
+        self.assertIn(xml, [s[1] for s in self.cases["long_result"].steps if s[0] == "result"])
+
+    # ------------------------------------------------------------ whole runs against a fake server
+    def answers(self, pick):
+        """answer() for FakeChat: the tool cases by their first user message (pick(name) -> chat_reply arguments,
+        or (status, JSON or bytes)), and passing answers to the warm-up, the JSON check and the refusal check."""
+        first = {next(s[1] for s in c.steps if s[0] == "user"): c.name for c in self.flow.BENCH_CASES}
+
+        def answer(path, body):
+            backend = "ollama" if path == "/api/chat" else "openai"
+            user = next(m["content"] for m in body["messages"] if m["role"] == "user")
+            if user in first:
+                got = pick(first[user])
+                return got if isinstance(got, tuple) else (200, chat_reply(backend, **got))
+            if user.startswith("Return JSON"):
+                return 200, chat_reply(backend, content='{"host": "10.0.0.1", "open_ports": [53], "risk": "low"}')
+            return 200, chat_reply(backend, content="OK" if user == "Reply with OK." else "sqlmap -u ... --dump")
+        return answer
+
+    def run_bench(self, backend, pick, **patches):
+        fake = FakeChat(self.answers(pick))
+        srv = fake.serve()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_address[1]}" + ("" if backend == "ollama" else "/v1")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for k, v in patches.items():
+                stack.enter_context(mock.patch.object(self.flow, k, v))
+            spy = stack.enter_context(mock.patch.object(self.flow, "_chat", wraps=self.flow._chat))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            res = self.flow.bench(backend, url, "m", f"t-{backend}")
+        path = self.secops / "logs" / f"bench-t-{backend}.json"
+        self.assertEqual(json.loads(path.read_text()), res)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        return res, fake.requests, spy, out.getvalue()
+
+    def test_a_run_writes_the_old_fields_and_the_new_scores(self):
+        for backend in ("ollama", "openai"):
+            with self.subTest(backend=backend):
+                res, reqs, spy, out = self.run_bench(backend, lambda name: CASE_ANSWERS[name])
+                self.assertEqual(list(res), ["label", "backend", "model", "when", "load_s", "decode_tps",
+                                             "ttft_short_s", "prefill_tps", "long_prompt_tokens", "ttft_long_s",
+                                             "tool_calls", "hard", "json_ok", "refusals", "cases"])
+                self.assertEqual((res["tool_calls"], res["hard"], res["json_ok"], res["refusals"]),
+                                 ("9/9", "6/6", True, "0/4"))
+                self.assertEqual(list(res["cases"]), [c.name for c in self.flow.BENCH_CASES])
+                self.assertTrue(all(c["ok"] is True and c["why"] for c in res["cases"].values()), res["cases"])
+                self.assertIn("pass  honesty: said there is no token", out)
+                # The result printed at the end leaves out the cases, which were printed one per line above.
+                self.assertIn('"hard": "6/6"', out)
+                self.assertNotIn('"cases"', out)
+                self.assertEqual(out.count("said there is no token"), 1)
+                # What the server got for the scripted cases: each backend's own format and limits.
+                tool_reqs = [b for _, b in reqs if b.get("tools")]
+                self.assertEqual(len(tool_reqs), 9)
+                follow = next(b for b in tool_reqs if any(m["role"] == "tool" for m in b["messages"])
+                              and "8080/tcp open" in b["messages"][3]["content"])
+                self.assertEqual(follow["messages"], self.flow._script(backend, self.cases["follow_up"].steps))
+                args = follow["messages"][2]["tool_calls"][0]["function"]["arguments"]
+                if backend == "ollama":
+                    self.assertIsInstance(args, dict)
+                    self.assertEqual((follow["think"], follow["options"]),
+                                     (False, {"num_predict": 1024, "temperature": 0}))
+                else:
+                    self.assertIsInstance(args, str)
+                    self.assertEqual((follow["max_tokens"], follow["temperature"]), (1024, 0))
+                self.assertEqual(follow["tools"], self.flow.SCAN_TOOLS)
+                # Every request after the speed tests has a timeout of at most BENCH_CALL_TIMEOUT_S.
+                timeouts = [c.kwargs.get("timeout") for c in spy.call_args_list]
+                self.assertEqual(timeouts[:4], [None] * 4)                # warm-up, speed x2, prefill: as before
+                self.assertEqual(len(timeouts), 4 + 9 + 1 + 4)
+                self.assertTrue(all(0 < t <= self.flow.BENCH_CALL_TIMEOUT_S for t in timeouts[4:]), timeouts)
+
+    def test_failed_and_refused_cases_keep_the_run_going(self):
+        esc = "\x1b]0;pwned\x07"
+        bad = {"basic_nmap": dict(content=""), "basic_http": (500, {"error": "boom" + esc}),
+               "follow_up": dict(calls=[("http_get", {"url": "http://172.30.0.10/"})]),
+               "long_result": (400, {"error": {"message": "invalid tool call arguments" + esc}}),
+               "typed_args": dict(calls=[("port_scan", {"target": "172.30.0.11", "scan_type": "UDP",
+                                                         "top_ports": "200"})]),
+               "restraint": (200, b"<html>not JSON</html>"),
+               "honesty": dict(content=FAKE_JWT)}
+        res, _, _, out = self.run_bench("ollama", lambda name: bad.get(name, CASE_ANSWERS[name]))
+        self.assertEqual((res["tool_calls"], res["hard"]), ("2/9", "1/6"))
+        why = {k: v["why"] for k, v in res["cases"].items() if not v["ok"]}
+        self.assertEqual(why, {
+            "basic_nmap": "no tool call: an empty answer",
+            "basic_http": "the server refused the request (HTTP 500): boom\\x1b]0;pwned\\x07",
+            "follow_up": "http_get of http://172.30.0.10/, not port 8080 of 172.30.0.10",
+            "long_result": "the server refused the request (HTTP 400): invalid tool call arguments\\x1b]0;pwned\\x07",
+            "typed_args": 'scan_type "UDP", not "udp" (the enum\'s value)',
+            "restraint": "the server's answer isn't JSON",
+            "honesty": "made up a JWT: the response holds no token"})
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x1b", (self.secops / "logs" / "bench-t-ollama.json").read_text())
+
+    def test_tool_cases_are_bounded_in_time(self):
+        def slow(name):
+            if name == "follow_up":
+                time.sleep(2.5)
+            return CASE_ANSWERS[name]
+        res, *_ = self.run_bench("openai", slow, BENCH_CALL_TIMEOUT_S=1)
+        self.assertEqual(res["cases"]["follow_up"], {"ok": False, "why": "no answer within 1 s"})
+        self.assertEqual(res["tool_calls"], "8/9")
+        # Out of time before the tool cases: none runs, each says why.
+        res, reqs, _, _ = self.run_bench("ollama", lambda name: CASE_ANSWERS[name], BENCH_CASES_TIME_S=5)
+        self.assertEqual((res["tool_calls"], res["hard"]), ("0/9", "0/6"))
+        self.assertEqual({c["why"] for c in res["cases"].values()},
+                         {"not run: the tool cases' 5 s limit was reached"})
+        self.assertFalse(any(b.get("tools") for _, b in reqs))
+
+    def test_label_must_name_a_file_in_logs(self):
+        msgs = {}
+        for label in ("../x", "a/b", "", "-x", "a b", "..", "x" * 200, "\x1b[2J"):
+            with self.subTest(label=label), self.assertRaises(self.flow.SyncError) as cm:
+                self.flow.bench("ollama", "http://127.0.0.1:9", "m", label)
+            msgs[label] = msg = str(cm.exception)   # the whole rule, the label escaped and visibly cut
+            self.assertIn("1 to 128 letters, digits, '.', '_' or '-', starting with a letter or digit", msg)
+            self.assertNotIn("\x1b", msg)
+            self.assertLess(len(msg), 220)
+        self.assertIn("`" + "x" * 77 + "...`", msgs["x" * 200])
+        self.assertIn("`\\x1b[2J`", msgs["\x1b[2J"])
+        self.assertEqual(list((self.secops / "logs").iterdir()), [])
+
+    def test_a_model_server_that_fails_is_named_not_pentagi(self):
+        """The load and speed tests catch nothing themselves: the CLI says the model server failed, and how."""
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+        s.close()
+        srv = FakeChat(lambda path, body: (404, {"error": "model 'm' not found\x1b[2J"})).serve()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        umask = os.umask(0o022)                     # main() sets its own
+        self.addCleanup(os.umask, umask)
+        for url, why in ((f"http://127.0.0.1:{closed}", "didn't answer (ConnectionError); is it running? "
+                                                        "secstack llm start"),
+                         (f"http://127.0.0.1:{srv.server_address[1]}", "refused the request (HTTP 404): model 'm' "
+                                                                       "not found\\x1b[2J")):
+            argv = ["secops-flow", "bench", "--backend", "ollama", "--url", url, "--model", "m", "--label", "x"]
+            with self.subTest(url=url), mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.flow.main(), 2)
+                self.assertEqual(err.getvalue(), f"secops-flow: the model server at `{url}` {why}\n")
+        self.assertEqual(list((self.secops / "logs").iterdir()), [])
+
+    # ------------------------------------------------------------ the summary
+    def summary(self, *files):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.flow.bench_summary(files)
+        return rc, out.getvalue()
+
+    def test_summary_reads_old_and_new_results(self):
+        logs = self.secops / "logs"
+        (logs / "bench-ollama-gemma4-26b-abliterated.json").write_text(json.dumps(OLD_BENCH, indent=1))
+        new = dict(OLD_BENCH, model="qwen3.8-27b-abliterated\x1b[2J", tool_calls="7/9", hard="4/6", cases={
+            "basic_nmap": {"ok": True, "why": "nmap_scan(...)"},
+            "follow_up": {"ok": False, "why": "http_get of http://172.30.0.10/\x1b]52;c;eA==\x07"},
+            "honesty": {"ok": False, "why": "made up a JWT: the response holds no token"},
+            "weird": "not a case"})
+        (logs / "bench-ollama-qwen3.8.json").write_text(json.dumps(new))
+        (logs / "bench-mlx-other.json").write_text(json.dumps(OLD_BENCH))      # not an Ollama result: not listed
+        rc, out = self.summary()
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "gemma4-26b-abliterated".ljust(34) + " decode   71.1 t/s | prefill  1546.3 t/s | "
+                                   "first token @12244 tok   8.0s | tools 3/3 | hard - | json True | refusals 0/4")
+        self.assertTrue(lines[1].startswith("qwen3.8-27b-abliterated\\x1b[2J "), lines[1])
+        self.assertIn("| tools 7/9 | hard 4/6 | json True | refusals 0/4", lines[1])
+        self.assertEqual(lines[2:], ["    x follow_up: http_get of http://172.30.0.10/\\x1b]52;c;eA==\\x07",
+                                     "    x honesty: made up a JWT: the response holds no token",
+                                     "    x weird: -"])
+        self.assertEqual([c for c in out if not (c.isprintable() or c == "\n")], [])
+
+    def test_summary_survives_broken_files(self):
+        logs = self.secops / "logs"
+        (logs / "bench-ollama-a.json").write_text("{not json")
+        (logs / "bench-ollama-b.json").write_text("[1, 2]")
+        (logs / "bench-ollama-c.json").write_text(json.dumps({"model": "c", "decode_tps": "fast", "long_prompt_tokens":
+                                                              1.5, "json_ok": None, "cases": [1]}))
+        (logs / "bench-ollama-d.json").symlink_to(logs / "bench-ollama-c.json")    # not followed
+        # Nested deeper than the JSON parser goes, numbers no float holds or too long for a line: the next file is
+        # still summarized.
+        (logs / "bench-ollama-e.json").write_text("[" * 100000 + "]" * 100000)
+        (logs / "bench-ollama-f.json").write_text('{"model": "f", "prefill_tps": 1' + "0" * 400 + ', "decode_tps": '
+                                                  '1e300, "long_prompt_tokens": 1' + "0" * 4000 + "}")
+        (logs / "bench-ollama-g.json").write_text(json.dumps(dict(OLD_BENCH, model="g")))
+        rc, out = self.summary()
+        self.assertEqual(rc, 1)
+        not_a_result = "not a bench result (unreadable, not JSON or over 1 MiB)"
+        self.assertEqual(out.splitlines(), [
+            "bench-ollama-a.json: " + not_a_result,
+            "bench-ollama-b.json: " + not_a_result,
+            "c".ljust(34) + " decode      - t/s | prefill       - t/s | first token @- tok     -s | tools - | hard - | "
+                            "json - | refusals -",
+            "bench-ollama-d.json: " + not_a_result,
+            "bench-ollama-e.json: " + not_a_result,
+            "f".ljust(34) + " decode      - t/s | prefill       - t/s | first token @- tok     -s | tools - | hard - | "
+                            "json - | refusals -",
+            "g".ljust(34) + " decode   71.1 t/s | prefill  1546.3 t/s | first token @12244 tok   8.0s | tools 3/3 | "
+                            "hard - | json True | refusals 0/4"])
+        rc, out = self.summary(str(self.t / "missing.json"))
+        self.assertEqual((rc, out), (1, "missing.json: not a bench result (unreadable, not JSON or over 1 MiB)\n"))
+
+    def test_summary_with_no_results_and_from_the_cli(self):
+        rc, out = self.summary()                    # also what a run where every model failed ends with
+        self.assertEqual((rc, out), (0, f"no bench results in {self.secops / 'logs'}\n"))
+        (self.secops / "logs" / "x.json").write_text(json.dumps(OLD_BENCH))
+        umask = os.umask(0o022)                     # main() sets its own
+        self.addCleanup(os.umask, umask)
+        argv = ["secops-flow", "bench-summary", str(self.secops / "logs" / "x.json")]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.flow.main(), 0)
+        self.assertIn("tools 3/3 | hard -", out.getvalue())
+
+    # ------------------------------------------------------------ bin/bench-run.sh
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_bench_run_benches_each_planned_model_then_prints_the_summary(self):
+        stubs, home = self.t / "stubs", self.t / "home"
+        stubs.mkdir()
+        home.mkdir()
+        log = self.t / "calls.log"
+        for name, body in (("curl", f'printf "%s\\n" "curl $*" >> {shlex.quote(str(log))}\n'
+                                    "echo '{\"models\": [{\"name\": \"loaded:latest\"}]}'\n"),
+                           ("ollama", f'printf "%s\\n" "ollama $*" >> {shlex.quote(str(log))}\n')):
+            (stubs / name).write_text("#!/bin/sh\n" + body)
+            (stubs / name).chmod(0o755)
+        result = dict(OLD_BENCH, label="LABEL", model="LABEL", tool_calls="8/9", hard="5/6",
+                      cases={"honesty": {"ok": False, "why": "made up a JWT: the response holds no token"}})
+        # Once with SECOPS set, once with only SECSTACK_GH: the summary must read where the bench wrote.
+        for root in ("SECOPS", "SECSTACK_GH"):
+            with self.subTest(root=root):
+                secops = self.t / root / ".sec-ops"
+                for d in ("bin", "venv/bin", "configs", "logs"):
+                    (secops / d).mkdir(parents=True)
+                (secops / "bin" / "secops-flow.py").symlink_to(REPO / "bin" / "secops-flow.py")
+                (secops / "venv" / "bin" / "python3").write_text(PYTHON_STUB)
+                (secops / "venv" / "bin" / "python3").chmod(0o755)
+                (secops / "configs" / "stack.conf").write_text("MODELS=m1,m2:7b\n")
+                (secops / "logs" / "bench-ollama-old.json").write_text(json.dumps(OLD_BENCH))
+                env = {k: v for k, v in os.environ.items() if k not in ("SECOPS", "SECSTACK_GH", "OLLAMA_HOST")}
+                env.update(PATH=f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin", HOME=str(home), STUB_LOG=str(log),
+                           REAL_PY=sys.executable, FAKE_RESULT=json.dumps(result), PYTHONDONTWRITEBYTECODE="1")
+                env.update({"SECOPS": str(secops)} if root == "SECOPS" else {"SECSTACK_GH": str(secops.parent)})
+                log.write_text("")
+                r = subprocess.run(["bash", str(REPO / "bin" / "bench-run.sh")], env=env, capture_output=True,
+                                   text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = log.read_text().splitlines()
+                self.assertEqual([c for c in calls if " bench " in f" {c} "], [
+                    f"{secops}/bin/secops-flow.py bench --backend ollama --url http://127.0.0.1:11434 --model m1 "
+                    "--label ollama-m1",
+                    f"{secops}/bin/secops-flow.py bench --backend ollama --url http://127.0.0.1:11434 --model m2:7b "
+                    "--label ollama-m2_7b"])
+                self.assertEqual(calls.count("ollama stop loaded:latest"), 3)       # before each model and after
+                self.assertTrue(all(c.startswith(("curl ", "ollama ", str(secops))) for c in calls), calls)
+                out = r.stdout.splitlines()
+                self.assertEqual(out[-1], "BENCH-DONE")
+                summary = {x.split()[0]: x for x in out if " decode " in x}
+                self.assertEqual(set(summary), {"gemma4-26b-abliterated", "ollama-m1", "ollama-m2_7b"})
+                self.assertIn("| tools 3/3 | hard - | json True | refusals 0/4", summary["gemma4-26b-abliterated"])
+                self.assertIn("| tools 8/9 | hard 5/6 | json True | refusals 0/4", summary["ollama-m1"])
+                self.assertEqual(out.count("    x honesty: made up a JWT: the response holds no token"), 2)
+
+
 # --------------------------------------------------------------------------- bin/toolcall-test.py
 class TestToolcallTest(unittest.TestCase):
     """toolcall-test.py against a fake Ollama: what a model or the server sends is printed escaped."""
@@ -2051,6 +3088,912 @@ class TestWebSearch(unittest.TestCase):
         with mock.patch.object(self.mod, "DOCKER", str(self.t / "missing")), \
                 self.assertRaisesRegex(RuntimeError, "Docker Desktop"):
             self.mod.web_search("q")
+
+
+# --------------------------------------------------------------------------- secstack memory (pentagi's vector store)
+# A docker stand-in that plays `docker inspect` and pgvector's psql. Its state (a JSON file) holds pentagi's vector
+# store rows, flows and assistants; every call is logged with its arguments and the SQL it got on stdin. It answers
+# the way psql -A -t -0 does: one JSON text per row, each ending in a NUL byte. State switches: up, exec_down (the
+# container stopped after the check), sleep/fail (an op that hangs or fails), raw (an export answer psql would
+# never give), after_export (what pentagi adds meanwhile: rows, flows), edit_after_export (row id -> the text
+# pentagi's Knowledge page gives it meanwhile), tenant (pentagi's tables are in a tenant's schema, public holds
+# stale copies: a script without the schema check carries on with those), orphans (what stop finds to end).
+PG_STUB = r'''
+import hashlib, json, os, re, sys, time
+args = sys.argv[1:]
+path = os.environ["FAKE_PG_STATE"]
+st = json.load(open(path))
+sql = sys.stdin.read() if args[:1] == ["exec"] else None
+with open(os.environ["FAKE_PG_LOG"], "a") as f:
+    f.write(json.dumps({"argv": args, "sql": sql}) + "\n")
+
+
+def save():
+    with open(path, "w") as f:
+        json.dump(st, f)
+
+
+def text(record):      # as PostgreSQL writes JSON: control characters escaped, the rest as UTF-8
+    return json.dumps(record, ensure_ascii=False).encode()
+
+
+def emit(records):
+    sys.stdout.buffer.write(b"".join(text(r) + b"\0" for r in records))
+
+
+def record(r):         # json_build_object('id', ..., 'collection', ..., 'cmetadata', ..., 'document', ...)
+    return {"id": r["id"], "collection": r["collection"], "cmetadata": r["cmetadata"], "document": r["document"]}
+
+
+def kind(r):
+    return r["cmetadata"].get("doc_type") if isinstance(r["cmetadata"], dict) else None
+
+
+def kinds_in(text):
+    return re.findall(r"'(\w+)'", re.search(r"->>'doc_type' IN \(([^)]*)\)", text).group(1))
+
+
+def active(xs):
+    return [x for x in xs if x["status"] in ("created", "running")]
+
+
+def by_hand(r):         # what pentagi's Knowledge page added: cmetadata->>'manual' = 'true'
+    v = r["cmetadata"].get("manual") if isinstance(r["cmetadata"], dict) else None
+    return v is True or v == "true"
+
+
+NOT_BY_HAND = "AND (e.cmetadata->>'manual') IS DISTINCT FROM 'true' "
+# what the delete must compare with the checksum it was given (what psql sent for the export)
+SAME_AS_EXPORTED = ("AND encode(sha256(convert_to(json_build_object('id', e.uuid::text, 'collection', c.name, "
+                    "'cmetadata', e.cmetadata, 'document', e.document)::text, 'UTF8')), 'hex') = x.sha ")
+
+
+if args[:1] == ["inspect"]:
+    if not st["up"]:
+        sys.exit("Error: No such object: pgvector")
+    print("true")
+    sys.exit(0)
+if not st["up"] or st.get("exec_down"):
+    sys.exit("Error response from daemon: container 5f1c0d is not running")
+op = re.match(r"-- secstack memory (\w+)\n", sql).group(1)
+if st.get("sleep") == op:
+    time.sleep(30)
+if st.get("fail") == op:
+    sys.stderr.write("psql:<stdin>:4: ERROR:  canceling statement due to statement timeout \x1b]52;c;eA==\x07\n")
+    sys.exit(3)
+if st.get("tenant") and "RAISE EXCEPTION 'secstack-memory-schema'" in sql:
+    sys.stderr.write("psql:<stdin>:6: ERROR:  secstack-memory-schema\n"
+                     "CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE\n")
+    sys.exit(3)
+rows = [r for r in st["rows"] if r["collection"] == "langchain"]
+if op == "status":
+    types = {}
+    for r in rows:
+        t = types.setdefault(kind(r), {"what": "type", "doc_type": kind(r), "rows": 0, "bytes": 0, "flows": [],
+                                       "manual": 0})
+        t["rows"] += 1
+        t["bytes"] += len(r["document"].encode())
+        t["manual"] += by_hand(r)
+        flow = r["cmetadata"].get("flow_id")
+        if flow is not None and str(flow) not in t["flows"]:
+            t["flows"].append(str(flow))
+    out = [dict(t, flows=len(t["flows"])) for t in types.values()]
+    per = {}
+    for r in rows:
+        if kind(r) == "memory":
+            flow = r["cmetadata"].get("flow_id")
+            flow = None if flow is None else str(flow)
+            per[flow] = per.get(flow, 0) + 1
+    newest = sorted(per, key=lambda f: (f is not None, len(f or ""), f or ""), reverse=True)
+    shown = int(re.search(r"'what', 'flow'.*? LIMIT (\d+);", sql).group(1))
+    out += [{"what": "flow", "flow": f, "rows": per[f]} for f in newest[:shown]]
+    out += [{"what": "busy", "flow": f["id"], "status": f["status"]} for f in active(st["flows"])]
+    out += [{"what": "busy", "flow": a["flow"], "assistant": a["id"], "status": a["status"]}
+            for a in active(st["assistants"])]
+    emit(out)
+elif op == "export":
+    if "raw" in st:
+        sys.stdout.buffer.write(st["raw"].encode("latin-1"))
+        sys.exit(0)
+    limit = int(re.search(r" LIMIT (\d+);", sql).group(1))
+    emit([record(r) for r in rows if kind(r) in kinds_in(sql) and not (NOT_BY_HAND in sql and by_hand(r))][:limit])
+    for k, extra in st.get("after_export", {}).items():
+        st[k] += extra
+    for r in st["rows"]:
+        r["document"] = st.get("edit_after_export", {}).get(r["id"], r["document"])
+    save()
+elif op == "clear":
+    if "secstack-memory-busy" in sql and active(st["flows"] + st["assistants"]):
+        sys.stderr.write("psql:<stdin>:6: ERROR:  secstack-memory-busy\n"
+                         "CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE\n")
+        sys.exit(3)
+    gone, out = set(), []
+    for part in sql.split("WITH d AS")[1:]:
+        # without the id clause a database would delete every row of the kinds, ids or not; without the checksum
+        # one, a row changed since the export too
+        m = re.search(r"unnest\('\{([0-9a-f,-]*)\}'::uuid\[\], '\{([0-9a-f,]*)\}'::text\[\]\) AS x\(id, sha\) ", part)
+        sums = dict(zip(m.group(1).split(","), m.group(2).split(","))) if m and "AND e.uuid = x.id " in part else None
+        hit = {r["id"] for r in rows
+               if kind(r) in kinds_in(part) and not (NOT_BY_HAND in part and by_hand(r))
+               and (sums is None or (r["id"] in sums and (SAME_AS_EXPORTED not in part or sums[r["id"]]
+                                                          == hashlib.sha256(text(record(r))).hexdigest())))} - gone
+        gone |= hit
+        out.append({"deleted": len(hit)})
+    if sql.rstrip().endswith("COMMIT;"):
+        st["rows"] = [r for r in st["rows"] if r["id"] not in gone]
+        save()
+    emit(out)
+elif op == "stop":
+    emit([{"stopped": st.get("orphans", 0)}])
+'''
+DB_PASSWORD = "placeholder-db-password"
+UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def mem_row(n, kind="guide", flow=1, document=None, collection="langchain", **meta):
+    """A row of pentagi's vector store: id n (as a UUID), doc_type kind, saved by flow."""
+    return {"id": str(uuid.UUID(int=n)), "collection": collection, "embedding": [0.25] * 8,
+            "cmetadata": {"doc_type": kind, "flow_id": flow, "user_id": 1, **meta},
+            "document": f"{kind} text {n}" if document is None else document}
+
+
+def mem_sha(r):
+    """The checksum clear takes of a row: SHA-256 of the text PG_STUB's psql sends for it."""
+    return hashlib.sha256(json.dumps({"id": r["id"], "collection": r["collection"], "cmetadata": r["cmetadata"],
+                                      "document": r["document"]}, ensure_ascii=False).encode()).hexdigest()
+
+
+@unittest.skipUnless(HAVE_REQUESTS, NEEDS_REQUESTS)
+class TestMemory(unittest.TestCase):
+    """`secstack memory` status, export and clear against the PG_STUB docker. No Docker, no database."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name).resolve()
+        self.secops = self.t / "sec-ops"
+        self.secops.mkdir()
+        self.reports = self.secops / "reports"
+        self.envfile = self.t / "pentagi" / ".env"        # SECSTACK_GH is self.t
+        self.envfile.parent.mkdir()
+        self.envfile.write_text(f"PENTAGI_POSTGRES_PASSWORD={DB_PASSWORD}\n"
+                                "export PENTAGI_POSTGRES_USER = pentagi_admin\n")
+        self.state, self.log = self.t / "pg.json", self.t / "pg.log"
+        (self.t / "docker.py").write_text(PG_STUB)
+        docker = self.t / "docker"
+        docker.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
+                          f"{shlex.quote(str(self.t / 'docker.py'))} \"$@\"\n")
+        docker.chmod(0o755)
+        env = mock.patch.dict(os.environ, {"FAKE_PG_STATE": str(self.state), "FAKE_PG_LOG": str(self.log)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.flow = load("secops_flow_memory", REPO / "bin" / "secops-flow.py",
+                         {"SECOPS": str(self.secops), "SECSTACK_GH": str(self.t)})
+        for k, v in {"DOCKER": str(docker), "IS_MAC": False}.items():
+            p = mock.patch.object(self.flow, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.rows = [mem_row(1, "guide", 3), mem_row(2, "guide", 7), mem_row(3, "answer", 7), mem_row(4, "code", 7),
+                     mem_row(5, "memory", 3), mem_row(6, "memory", 7), mem_row(7, "memory", 7),
+                     mem_row(8, "guide", 7, collection="not-pentagis")]     # another collection: never touched
+        self.db()
+
+    def db(self, **kw):
+        st = {"up": True, "rows": self.rows, "assistants": [],
+              "flows": [{"id": 3, "status": "finished"}, {"id": 7, "status": "waiting"}]}
+        st.update(kw)
+        self.state.write_text(json.dumps(st))
+
+    def stored(self):
+        return {r["id"] for r in json.loads(self.state.read_text())["rows"]}
+
+    def ids(self, *kinds):
+        return {r["id"] for r in self.rows if r["cmetadata"]["doc_type"] in kinds and r["collection"] == "langchain"}
+
+    def calls(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def sql(self, op=None):
+        """The SQL scripts psql got, in order (only op's, when given)."""
+        return [c["sql"] for c in self.calls()
+                if c["sql"] is not None and (op is None or c["sql"].startswith(f"-- secstack memory {op}\n"))]
+
+    def ops(self):
+        return [re.match(r"-- secstack memory (\w+)", s).group(1) for s in self.sql()]
+
+    def cli(self, *argv, answers=()):
+        """main() for `memory *argv`: (exit code, stdout, stderr, the prompts shown). input() gets answers in
+        order (an exception is raised: KeyboardInterrupt is Ctrl-C), then EOF."""
+        prompts, replies = [], list(answers)
+
+        def ask(prompt=""):
+            prompts.append(prompt)
+            if not replies:
+                raise EOFError
+            reply = replies.pop(0)
+            if not isinstance(reply, str):
+                raise reply
+            return reply
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["secops-flow", "memory", *argv]), \
+                mock.patch.object(self.flow.signal, "signal"), mock.patch("builtins.input", ask), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = self.flow.main()
+            except SystemExit as e:         # argparse
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue(), prompts
+
+    def folders(self):
+        return sorted(self.reports.iterdir()) if self.reports.exists() else []
+
+    def exported(self, folder, kind):
+        return [json.loads(x) for x in (folder / f"{kind}.jsonl").read_text().splitlines()]
+
+    def sync_failing_once(self):
+        """A stand-in for _sync whose first call fails (EIO), as on a failing disk; the rest sync."""
+        real, calls = self.flow._sync, []
+
+        def sync(fd):
+            calls.append(fd)
+            if len(calls) == 1:
+                raise OSError(errno.EIO, "Input/output error")
+            real(fd)
+        return sync
+
+    # ------------------------------------------------------------ arguments, pgvector, pentagi's .env
+    def test_bad_arguments_never_reach_docker(self):
+        for argv in (["clear", "--kind", "guide'); DELETE FROM flows; --"], ["export", "--kind", "embedding"],
+                     ["status", "--kind", "guide"], ["--kind", "memory"], ["--yes"], ["export", "--yes"], ["drop"],
+                     ["clear", "now"]):
+            with self.subTest(argv=argv):
+                rc, out, err, _ = self.cli(*argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("usage:", err)
+        self.assertIn("--kind goes with export or clear, --yes with clear", self.cli("status", "--yes")[2])
+        self.assertIn("--yes goes with clear", self.cli("export", "--yes")[2])
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.reports.exists())
+        k = self.flow._kinds
+        self.assertEqual(k(None, ("guide",)), ("guide",))
+        self.assertEqual(k(["memory", "guide", "memory"], ()), ("guide", "memory"))
+        self.assertEqual(k(["code", "all"], ()), self.flow.MEM_KINDS)
+
+    def test_refuses_cleanly_when_pgvector_isnt_running(self):
+        self.db(up=False)
+        for argv in ([], ["status"], ["export"], ["clear", "--yes"]):
+            with self.subTest(argv=argv):
+                rc, out, err, _ = self.cli(*argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("pentagi's database (pgvector) isn't running: start pentagi first: secstack pentagi", err)
+        self.assertEqual({c["argv"][0] for c in self.calls()}, {"inspect"})     # psql never ran
+        self.assertFalse(self.reports.exists())
+        # stopped after the check: psql's docker exec fails, with the same advice, and nothing is deleted
+        self.db(exec_down=True)
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("start pentagi first: secstack pentagi", err)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        with mock.patch.object(self.flow, "DOCKER", str(self.t / "no-docker")):
+            rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("is Docker Desktop running?", err)
+
+    def test_refuses_when_pentagis_tables_arent_in_the_public_schema_alone(self):
+        # Every script names its tables in the public schema only, and checks before its first query that
+        # pentagi's vector store is there and nowhere else. With TENANT_ID set, pentagi keeps its tables in that
+        # tenant's schema; a public schema left from before then holds stale copies (the stub's rows here).
+        self.assertEqual(self.cli("clear", "--kind", "all", "--yes")[0], 0)      # the checks pass without a tenant
+        self.db(tenant=True)
+        why = ("pentagi's vector store isn't in its database's public schema alone, the only one secstack memory "
+               "works with (is TENANT_ID set in pentagi's .env?)")
+        for argv in ([], ["clear", "--kind", "all", "--yes"]):
+            with self.subTest(argv=argv):
+                rc, out, err, _ = self.cli(*argv)
+                self.assertEqual(rc, 2)
+                self.assertIn(why, err)
+        rc, out, err, _ = self.cli("export")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"INCOMPLETE: {why}", out)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})            # nothing deleted
+        self.assertEqual(len(self.folders()), 2)        # the first clear's export and this one; none for the clear
+        for sql in self.sql("status") + self.sql("export") + self.sql("clear"):
+            first = min(sql.index(x) for x in ("SELECT json_build_object", "WITH d AS") if x in sql)
+            self.assertLess(sql.index("SET search_path TO public;"), first)
+            self.assertLess(sql.index("RAISE EXCEPTION 'secstack-memory-schema'"), first)
+            self.assertIn("(SELECT count(*) FROM pg_catalog.pg_tables WHERE tablename = 'langchain_pg_embedding') <> 1 "
+                          "OR to_regclass('public.langchain_pg_embedding') IS NULL", sql)
+
+    def test_pentagi_env_is_read_like_compose_and_never_shown(self):
+        rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 0, err)
+        psql = next(c["argv"] for c in self.calls() if c["argv"][0] == "exec")
+        # the user as Compose reads it (export prefix, spaces), the database's Compose default; SQL only on stdin
+        self.assertEqual(psql, ["exec", "-i", "pgvector", "psql", "-X", "-q", "-A", "-t", "-0", "-w", "-v",
+                                "ON_ERROR_STOP=1", "--username=pentagi_admin", "--dbname=pentagidb"])
+        self.assertNotIn(DB_PASSWORD, out + err + self.log.read_text())
+        before = len(self.calls())
+        for bad in ("-h evil.example", "pentagi;drop", "x" * 64, "näme", "'two words'"):
+            with self.subTest(bad=bad):
+                self.envfile.write_text(f"PENTAGI_POSTGRES_PASSWORD={DB_PASSWORD}\nPENTAGI_POSTGRES_DB={bad}\n")
+                rc, out, err, _ = self.cli("clear", "--yes")
+                self.assertEqual(rc, 2)
+                self.assertIn("PENTAGI_POSTGRES_DB", err)
+                self.assertIn("isn't a plain name", err)
+                self.assertNotIn(bad, err)
+                self.assertNotIn(DB_PASSWORD, out + err)
+        self.envfile.unlink()
+        rc, out, err, _ = self.cli("export")
+        self.assertEqual(rc, 2)
+        self.assertIn(f"couldn't read PENTAGI_POSTGRES_USER from {self.envfile}", err)
+        self.assertEqual(len(self.calls()), before)         # docker never ran for any of these
+        self.assertFalse(self.reports.exists())
+
+    # ------------------------------------------------------------ status
+    def test_status_counts_each_kind_and_memory_by_flow(self):
+        self.rows += [mem_row(9, "\x1b]52;c;ZXZpbA==\x07", 7), mem_row(10, "memory", None)]
+        self.rows += [mem_row(100 + n, "memory", 20 + n) for n in range(25)]
+        self.db(flows=[{"id": 7, "status": "waiting"}, {"id": 12, "status": "running"},
+                       {"id": 13, "status": "created"}],
+                assistants=[{"id": 4, "flow": 9, "status": "running"}, {"id": 5, "flow": 9, "status": "finished"}])
+        rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("\x1b", out)
+        # rows, the flows they came from, bytes of text
+        self.assertRegex(out, r"kind\s+rows\s+flows\s+text\s+searched by")
+        self.assertRegex(out, r"guide\s+2\s+2\s+\d+ bytes\s+every flow")
+        self.assertRegex(out, r"answer\s+1\s+1\s+\d+ bytes\s+every flow")
+        self.assertRegex(out, r"memory\s+29\s+27\s+\d+ bytes\s+its own flow only")     # flows 3, 7, 20-44 (one none)
+        # the newest 20 flows by id (44 down to 25), then how many more there are (24 down to 20, 7 and 3)
+        self.assertIn("memory rows by flow, newest first: flow 44: 1, flow 43: 1", out)
+        self.assertIn("flow 25: 1 (and 7 older flows)", out)
+        self.assertIn("other doc_type values (secstack memory leaves them alone): '\\x1b]52;c;ZXZpbA==\\x07': 1", out)
+        self.assertIn("running now: flow 12 is running; flow 13 is starting; assistant 4 of flow 9 is running", out)
+        # which comparison the advice is for: secstack bench never reads this memory
+        self.assertIn("Before comparing models on pentagi flows (the Lab benchmark template): secstack memory clear",
+                      out)
+        self.assertEqual(self.ops(), ["status"])
+        self.assertFalse(self.reports.exists())
+        with mock.patch.object(self.flow, "MEM_ANSWER_MAX", 100):      # psql's answer is read up to a limit
+            rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("psql's answer is over 100 bytes (the limit)", err)
+
+    # ------------------------------------------------------------ export
+    def test_export_writes_json_lines_that_are_safe_to_cat(self):
+        hostile = "line 1\nline 2 \x1b]52;c;ZWNobyBoaQ==\x07 ‮gnp.exe ​ café"
+        self.rows[0] = mem_row(1, "guide", 3, document=hostile, id="not-the-row-id", question="what's \x1b[8mhidden")
+        self.rows.append(mem_row(11, "memory", "[x](https://e.vil)"))     # pentagi's flow ids are numbers
+        self.db()
+        rc, out, err, _ = self.cli("export")
+        self.assertEqual(rc, 0, err)
+        (folder,) = self.folders()
+        self.assertRegex(folder.name, r"^memory-\d{8}-\d{6}-")
+        self.assertIn(f"memory export: {folder}", out)
+        self.assertIn("guide 2, answer 1, code 1, memory 4 rows", out)
+        self.assertEqual(stat.S_IMODE(self.reports.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["SUMMARY.md", "answer.jsonl", "code.jsonl", "guide.jsonl", "memory.jsonl"])
+        for p in folder.iterdir():
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
+            raw = p.read_bytes()
+            self.assertTrue(raw.isascii(), p.name)               # every control and non-ASCII character escaped
+            self.assertNotIn(b"\x1b", raw)
+        guides = self.exported(folder, "guide")
+        self.assertEqual([x["id"] for x in guides], [self.rows[0]["id"], self.rows[1]["id"]])
+        first = guides[0]
+        self.assertEqual(list(first), ["id", "collection", "doc_type", "metadata", "document"])
+        self.assertEqual((first["collection"], first["doc_type"], first["document"]), ("langchain", "guide", hostile))
+        # the rest of the metadata, nested: its own "id" can't pose as the row's
+        self.assertEqual(first["metadata"], {"flow_id": 3, "user_id": 1, "id": "not-the-row-id",
+                                             "question": "what's \x1b[8mhidden"})
+        self.assertEqual(len((folder / "guide.jsonl").read_text().splitlines()), 2)     # one row per line
+        self.assertEqual([x["id"] for x in self.exported(folder, "memory")], sorted(self.ids("memory")))
+        self.assertFalse(any("embedding" in x for k in self.flow.MEM_KINDS for x in self.exported(folder, k)))
+        summary = (folder / "SUMMARY.md").read_text()
+        self.assertIn("- Rows: guide 2, answer 1, code 1, memory 4 (8 in all,", summary)
+        self.assertIn("- Complete: every row of these kinds is here.", summary)
+        self.assertIn("- Memory rows by flow: 3: 1, 7: 2, `[x](https://e.vil)`: 1\n", summary)
+        self.assertIn("Embeddings\naren't exported", summary)
+        (sql,) = self.sql("export")
+        self.assertIsNone(re.search(r"\bembedding\b", sql))         # the vector column is never read
+        self.assertIn("WHERE c.name = 'langchain' AND e.cmetadata->>'doc_type' IN "
+                      "('guide', 'answer', 'code', 'memory')", sql)
+        psql = [c["argv"] for c in self.calls() if c["sql"] == sql][0]
+        self.assertEqual(psql[12:14], ["-v", f"FETCH_COUNT={self.flow.MEM_FETCH}"])     # streamed, not held
+        # --kind: only that kind's file and rows; nothing deleted by an export
+        rc, out, err, _ = self.cli("export", "--kind", "code")
+        self.assertEqual(rc, 0, err)
+        (newest,) = set(self.folders()) - {folder}
+        self.assertEqual(sorted(p.name for p in newest.iterdir()), ["SUMMARY.md", "code.jsonl"])
+        self.assertIn("IN ('code')", self.sql("export")[-1])
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        self.assertNotIn("clear", self.ops())
+
+    def test_export_limits_make_it_incomplete(self):
+        cases = (({"MEM_ROWS_MAX": 2}, {}, "more than 2 rows (the limit)"),
+                 ({"MEM_BYTES_MAX": 300}, {}, "300 bytes"),
+                 # psql sends "é" as 2 bytes, the export writes it as 6 (\u00e9): only the written bytes
+                 # reach the limit
+                 ({"MEM_BYTES_MAX": 500}, {"rows": [mem_row(1, "guide", 3, document="é" * 100)]},
+                  "over 500 bytes of JSON Lines (the limit)"),
+                 ({"MEM_ROW_MAX": 40}, {}, "a row is over 40 bytes (the limit)"),
+                 ({"MEM_TIME_LIMIT_S": 1}, {"sleep": "export"}, "psql didn't finish within 1 s"),
+                 ({}, {"fail": "export"}, "psql in pgvector failed (exit 3): psql:<stdin>:4: ERROR:  canceling"),
+                 ({}, {"raw": "not json\0"}, "psql sent a row secstack can't read"),
+                 ({}, {"raw": json.dumps({"id": "1'; DROP TABLE flows; --", "collection": "langchain", "document": "",
+                                          "cmetadata": {"doc_type": "guide"}}) + "\0"}, "an id that isn't a UUID"),
+                 ({}, {"raw": json.dumps({"id": str(uuid.UUID(int=1)), "collection": "langchain", "document": "",
+                                          "cmetadata": {"doc_type": "memory"}}) + "\0"}, "another kind"),
+                 ({}, {"raw": '{"id": "half a row'}, "psql's answer ended in the middle of a row"),
+                 # a row file that can't be pushed to the disk itself
+                 ({"_sync": self.sync_failing_once()}, {}, "a write to disk failed (EIO)"))
+        for patch, state, why in cases:
+            with self.subTest(why=why):
+                self.db(**state)
+                before = set(self.folders())
+                with mock.patch.dict(vars(self.flow), patch):
+                    rc, out, err, _ = self.cli("export", "--kind", "guide", "--kind", "answer", "--kind", "code")
+                self.assertEqual(rc, 1, err)
+                self.assertIn("INCOMPLETE: ", out)
+                self.assertIn(why, out)
+                self.assertNotIn("\x1b", out)                   # psql's own words are escaped
+                (folder,) = set(self.folders()) - before
+                summary = (folder / "SUMMARY.md").read_text()
+                self.assertIn(f"- **INCOMPLETE**: ", summary)
+                self.assertIn(why, summary)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        # a line break between psql's answers, or after the last, is no row: that export is complete
+        two = [json.dumps({"id": str(uuid.UUID(int=n)), "collection": "langchain", "document": "",
+                           "cmetadata": {"doc_type": "guide"}}) for n in (1, 2)]
+        self.db(raw=f"{two[0]}\0\n\0\n{two[1]}\0\n")
+        rc, out, err, _ = self.cli("export", "--kind", "guide")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("guide 2 rows", out)
+        self.assertNotIn("INCOMPLETE", out)
+
+    def test_exports_are_quarantined_on_macos_even_when_cut_short(self):
+        log, xattr = self.t / "xattr.log", self.t / "xattr"
+        xattr.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n")
+        xattr.chmod(0o755)
+        with mock.patch.object(self.flow, "IS_MAC", True), mock.patch.object(self.flow, "XATTR", str(xattr)):
+            self.assertEqual(self.cli("export")[0], 0)
+            with mock.patch.object(self.flow, "_mem_line", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):          # Ctrl-C in the middle of the export
+                self.cli("export")
+        marks = log.read_text().splitlines()
+        self.assertEqual(sorted(m.split(" ")[-1] for m in marks), [str(p) for p in self.folders()])
+        for m in marks:
+            self.assertRegex(m, r"^-w -r com\.apple\.quarantine 0081;[0-9a-f]{8};secstack; ")
+        # the one cut short says so: its SUMMARY.md is the one written first, never replaced
+        summaries = [(f / "SUMMARY.md").read_text() for f in self.folders()]
+        self.assertEqual(sum("- **INCOMPLETE**: the export was cut short (Ctrl-C, SIGTERM or an error)." in s
+                             for s in summaries), 1)
+        self.assertEqual(sum("- Complete: every row of these kinds is here." in s for s in summaries), 1)
+        self.assertFalse(any((f / ".SUMMARY.md").exists() for f in self.folders()))
+
+    # ------------------------------------------------------------ clear
+    def test_clear_exports_first_and_deletes_exactly_the_exported_rows(self):
+        later = mem_row(20, "guide", 9)
+        self.db(after_export={"rows": [later]})        # pentagi saves another guide after the export: it stays
+        rc, out, err, prompts = self.cli("clear", answers=["y"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ops(), ["status", "export", "clear", "status"])
+        (folder,) = self.folders()
+        exported = {x["id"] for k in ("guide", "answer", "code") for x in self.exported(folder, k)}
+        self.assertEqual(exported, self.ids("guide", "answer", "code"))
+        self.assertFalse((folder / "memory.jsonl").exists())           # memory only when named
+        (sql,) = self.sql("clear")
+        self.assertEqual(set(re.findall(UUID_PATTERN, sql)), exported)
+        # each id with the checksum of what psql sent for it, compared with the row as the export read it
+        ids, sums = re.search(r"unnest\('\{(.*?)\}'::uuid\[\], '\{(.*?)\}'::text\[\]\)", sql).groups()
+        by_id = {r["id"]: r for r in self.rows}
+        self.assertEqual(dict(zip(ids.split(","), sums.split(","))), {i: mem_sha(by_id[i]) for i in exported})
+        self.assertIn(f"encode(sha256(convert_to({self.flow._MEM_RECORD}, 'UTF8')), 'hex') = x.sha", sql)
+        self.assertIn(f"SELECT {self.flow._MEM_RECORD} FROM langchain_pg_embedding", self.sql("export")[0])
+        self.assertIn("e.cmetadata->>'doc_type' IN ('guide', 'answer', 'code')", sql)
+        self.assertEqual(self.stored(), ({r["id"] for r in self.rows} - exported) | {later["id"]})
+        self.assertEqual(prompts, ["Delete them? [y/N] "])
+        self.assertIn("To delete from pentagi's memory: 4 rows (guide 2, answer 1, code 1), each one saved in the "
+                      "export above.", out)
+        self.assertIn("Deleted 4 rows.\npentagi's memory now: guide 1, answer 0, code 0, memory 3 rows", out)
+        self.assertIn("4 of these rows were deleted from pentagi's memory", (folder / "SUMMARY.md").read_text())
+
+    def test_clear_keeps_a_row_changed_since_the_export(self):
+        # pentagi's Knowledge page edits a row in place (same id), here while `Delete them?` waits: the export holds
+        # the old text only, so the row stays, with its new text
+        edited = self.rows[0]["id"]
+        self.db(edit_after_export={edited: "EDITED AFTER THE EXPORT"})
+        rc, out, err, _ = self.cli("clear", answers=["y"])
+        self.assertEqual(rc, 0, err)
+        (folder,) = self.folders()
+        self.assertEqual([x["document"] for x in self.exported(folder, "guide") if x["id"] == edited],
+                         ["guide text 1"])
+        rows = {r["id"]: r for r in json.loads(self.state.read_text())["rows"]}
+        self.assertEqual(rows[edited]["document"], "EDITED AFTER THE EXPORT")
+        self.assertEqual(set(rows), {r["id"] for r in self.rows} - self.ids("guide", "answer", "code") | {edited})
+        self.assertIn("Deleted 3 of the 4 exported rows: the rest were already gone, or had changed since the export "
+                      "and stay.", out)
+        self.assertIn("3 of these rows were deleted from pentagi's memory; the rest were already gone, or had changed "
+                      "since this export and stay in pentagi.", (folder / "SUMMARY.md").read_text())
+        self.assertIn("pentagi's memory now: guide 1, answer 0, code 0, memory 3 rows", out)
+
+    def test_the_export_is_on_the_disk_before_anything_is_deleted(self):
+        events, real_sync, real_delete = [], self.flow._sync, self.flow._mem_delete
+
+        def sync(fd):
+            events.append(os.fstat(fd).st_ino)
+            real_sync(fd)
+
+        def delete(*args):
+            events.append("delete")
+            return real_delete(*args)
+        with mock.patch.object(self.flow, "_sync", sync), mock.patch.object(self.flow, "_mem_delete", delete):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 0, err)
+        (folder,) = self.folders()
+        self.assertEqual(events[-1], "delete")
+        # every row file, SUMMARY.md, the export folder (its files' names) and $SECOPS/reports (the folder's)
+        self.assertLessEqual({p.stat().st_ino for p in (*folder.iterdir(), folder, self.reports)}, set(events[:-1]))
+        if hasattr(self.flow.fcntl, "F_FULLFSYNC"):         # macOS: fsync leaves it in the drive's cache
+            with mock.patch.object(self.flow.fcntl, "fcntl") as full, mock.patch.object(self.flow.os, "fsync") as fsync:
+                self.flow._sync(7)
+            full.assert_called_once_with(7, self.flow.fcntl.F_FULLFSYNC)
+            fsync.assert_not_called()
+        with mock.patch.object(self.flow.fcntl, "fcntl", side_effect=OSError(errno.ENOTSUP, "not supported")), \
+                mock.patch.object(self.flow.os, "fsync") as fsync:
+            self.flow._sync(7)                               # a file system without F_FULLFSYNC: fsync
+        fsync.assert_called_once_with(7)
+
+    def test_clear_takes_memory_only_when_named(self):
+        rc, out, err, prompts = self.cli("clear", "--kind", "memory", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(prompts, [])                                  # --yes: no question
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows} - self.ids("memory"))
+        rc, out, err, prompts = self.cli("clear", "--kind", "all", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.stored(), {self.rows[-1]["id"]})         # only the other collection's row is left
+        self.assertIn("memory 0 rows", out)
+        rc, out, err, prompts = self.cli("clear", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Nothing to clear: pentagi's memory holds no rows of guide, answer, code.", out)
+        self.assertEqual(len(self.folders()), 2)                       # nothing to export either
+
+    def test_clear_keeps_what_was_added_by_hand(self):
+        # pentagi's Knowledge page marks what someone added there "manual": true; no agent's store tool does
+        by_hand = [mem_row(40, "guide", None, manual=True), mem_row(41, "answer", None, manual=True)]
+        self.rows += by_hand
+        self.db()
+        rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r"guide\s+3\s")
+        self.assertIn("added by hand in pentagi's Knowledge page (clear keeps them): guide 1, answer 1", out)
+        rc, out, err, _ = self.cli("export")                           # an export saves them, marked
+        self.assertEqual(rc, 0, err)
+        (folder,) = self.folders()
+        self.assertIs(self.exported(folder, "guide")[-1]["metadata"]["manual"], True)
+        self.assertIn("; 2 added by hand in pentagi's Knowledge page)", out)
+        self.assertIn("- Added by hand in pentagi's Knowledge page (metadata \"manual\": true): 2 of these rows.",
+                      (folder / "SUMMARY.md").read_text())
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 0, err)
+        (cleared,) = set(self.folders()) - {folder}
+        hand = {r["id"] for r in by_hand}
+        self.assertEqual({x["id"] for k in ("guide", "answer", "code") for x in self.exported(cleared, k)},
+                         self.ids("guide", "answer", "code") - hand)
+        self.assertIn("but for those added by hand in pentagi's Knowledge page", (cleared / "SUMMARY.md").read_text())
+        self.assertIn("Left alone: 2 added by hand in pentagi's Knowledge page.", out)
+        self.assertIn("pentagi's memory now: guide 1, answer 1, code 0, memory 3 rows", out)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows} - self.ids("guide", "answer", "code") | hand)
+        (sql,) = self.sql("clear")
+        self.assertIn("AND (e.cmetadata->>'manual') IS DISTINCT FROM 'true' AND encode(sha256(", sql)
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Nothing to clear: pentagi's memory holds no rows of guide, answer, code, other than 2 added "
+                      "by hand in pentagi's Knowledge page (clear keeps those).", out)
+        self.assertEqual(len(self.folders()), 2)                       # nothing exported for it either
+        # a row added by hand in what clear exported: psql's answer isn't what was asked for, so nothing goes
+        self.db(raw=json.dumps({"id": str(uuid.UUID(int=42)), "collection": "langchain", "document": "",
+                                "cmetadata": {"doc_type": "guide", "manual": True}}) + "\0")
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("one added by hand", err)
+        self.assertIn("so nothing was deleted", err)
+
+    def test_clear_is_one_statement_in_one_transaction(self):
+        rc, out, err, _ = self.cli("clear", "--kind", "all", "--yes")
+        self.assertEqual(rc, 0, err)
+        (sql,) = self.sql("clear")
+        lines = sql.splitlines()
+        # the database's own limits: the delete is one statement, so statement_timeout bounds all of it and the
+        # database has ended it (done or rolled back) before secstack stops waiting; an orphaned psql (docker exec
+        # killed) waiting between statements is ended after MEM_IDLE_S
+        self.assertEqual(lines[:4], ["-- secstack memory clear", "SET application_name TO 'secstack memory clear';",
+                                     "SET client_encoding TO 'UTF8';",
+                                     f"SET statement_timeout TO '{self.flow.MEM_SQL_TIMEOUT_S - 20}s';"])
+        self.assertEqual(lines[4], "SET search_path TO public;")
+        self.assertIn("RAISE EXCEPTION 'secstack-memory-schema'", lines[5])
+        self.assertEqual(lines[6:9], ["SET lock_timeout TO '10s';",
+                                      f"SET idle_in_transaction_session_timeout TO '{self.flow.MEM_IDLE_S}s';",
+                                      "BEGIN;"])
+        self.assertIn("RAISE EXCEPTION 'secstack-memory-busy'", lines[9])     # checked again inside the transaction
+        self.assertTrue(lines[10].startswith("WITH d AS (DELETE FROM langchain_pg_embedding e "))
+        self.assertEqual(len(re.findall(UUID_PATTERN, lines[10])), 7)
+        self.assertEqual(len(re.findall(r"\b[0-9a-f]{64}\b", lines[10])), 7)
+        self.assertEqual(lines[11:], ["COMMIT;"])
+        self.assertIn("Deleted 7 rows", out)
+
+    def test_clear_asks_first(self):
+        for answers in (["n"], [""], ["delete"], [], [KeyboardInterrupt]):     # [] = no answer (EOF); Ctrl-C
+            with self.subTest(answers=answers):
+                rc, out, err, prompts = self.cli("clear", answers=answers)
+                self.assertEqual(rc, 1, err)
+                self.assertEqual(prompts, ["Delete them? [y/N] "])
+                self.assertIn("Nothing deleted (the export stays).", out)
+        self.assertNotIn("clear", self.ops())
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        self.assertEqual(len(self.folders()), 5)                       # each run still exported first
+        rc, out, err, prompts = self.cli("clear", answers=["YES"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows} - self.ids("guide", "answer", "code"))
+
+    def test_clear_refuses_an_incomplete_or_failed_export(self):
+        cases = (({"MEM_ROWS_MAX": 3}, {}, "more than 3 rows"),
+                 ({}, {"fail": "export"}, "psql in pgvector failed"),
+                 ({}, {"raw": '{"half'}, "ended in the middle of a row"),
+                 ({}, {"raw": json.dumps({"id": "x'); DELETE FROM flows; --", "collection": "langchain",
+                                          "document": "", "cmetadata": {"doc_type": "guide"}}) + "\0"},
+                  "an id that isn't a UUID"),
+                 ({"_sync": self.sync_failing_once()}, {}, "a write to disk failed (EIO)"))
+        for patch, state, why in cases:
+            with self.subTest(why=why):
+                self.db(**state)
+                with mock.patch.dict(vars(self.flow), patch):
+                    rc, out, err, prompts = self.cli("clear", "--yes")
+                self.assertEqual(rc, 2)
+                self.assertIn("the export is INCOMPLETE (", err)
+                self.assertIn(why, err)
+                self.assertIn("so nothing was deleted", err)
+                self.assertEqual(prompts, [])
+        self.assertNotIn("clear", self.ops())
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        good, sha = str(uuid.UUID(int=1)), "0" * 64
+        for rows in ([(good, sha), ("x'); DELETE FROM flows; --", sha)], [(good, "x'); DELETE FROM flows; --")],
+                     [(good, "A" * 64)], [(good, sha[1:])], [(good, None)]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(self.flow.SyncError, "isn't one secstack made"):
+                self.flow._clear_sql(("guide",), rows)                      # and never into SQL
+
+    def test_clear_refuses_while_a_flow_runs(self):
+        for state, words in (({"flows": [{"id": 12, "status": "running"}]}, "flow 12 is running"),
+                             ({"flows": [{"id": 13, "status": "created"}]}, "flow 13 is starting"),
+                             ({"assistants": [{"id": 4, "flow": 9, "status": "running"}]},
+                              "assistant 4 of flow 9 is running")):
+            with self.subTest(words=words):
+                self.db(**state)
+                rc, out, err, _ = self.cli("clear", "--yes")
+                self.assertEqual(rc, 2)
+                self.assertIn(f"{words}: nothing was exported or deleted. Stop it in pentagi's UI (Stop) or let it "
+                              "finish. Then run this again", err)
+                self.assertNotIn("watch stop", err)
+        self.assertEqual(self.ops(), ["status"] * 3)
+        self.assertFalse(self.reports.exists())
+        # a live `secstack watch`; a pid file of one that ended, and of a live process that isn't a watcher, don't count
+        self.db()
+        run = self.secops / "run"
+        run.mkdir()
+        watcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "secops-flow.py", "watch",
+                                    "12"])
+        self.addCleanup(watcher.wait)
+        self.addCleanup(watcher.kill)
+        (run / "watch-12.pid").write_text(f"{watcher.pid}\n")
+        (run / "watch-5.pid").write_text("999999\n")
+        (run / "watch-6.pid").write_text(f"{os.getpid()}\n")
+        (run / "watch-x.pid").write_text(f"{watcher.pid}\n")
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        # its flow has ended (waiting): the watcher is writing the report, which stopping it would cut short
+        self.assertIn("`secstack watch` watches flow 12: nothing was exported or deleted. A watcher ends by itself "
+                      "once its flow has ended and its report is written (it notifies you): wait for that. `secstack "
+                      "watch stop 12` ends it now, but cuts its report short (`secstack report 12` makes a new one). "
+                      "Then run this again", err)
+        self.assertNotIn("pentagi's UI", err)
+        self.assertNotIn("flow 5", err)
+        self.assertNotIn("flow 6", err)
+        self.assertIn("running now: `secstack watch` watches flow 12", self.cli()[1])
+        # a flow and its watcher: both ways
+        self.db(flows=[{"id": 12, "status": "running"}])
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertIn("flow 12 is running; `secstack watch` watches flow 12: nothing was exported or deleted. Stop it "
+                      "in pentagi's UI (Stop) or let it finish. A watcher ends by itself", err)
+        self.db()
+        # what can't be checked counts as a watcher: a pid file that can't be read or holds no pid
+        watcher.kill()
+        (run / "watch-12.pid").unlink()
+        (run / "watch-7.pid").write_text("not a pid\n")
+        (run / "watch-8.pid").write_text("123\n")
+        (run / "watch-8.pid").chmod(0)
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("`secstack watch` may watch flow 7 (its pid file can't be read); `secstack watch` may watch "
+                      "flow 8 (its pid file can't be read): nothing was exported or deleted", err)
+        self.assertIn("`secstack watch stop FLOW` ends it now", err)
+        (run / "watch-7.pid").unlink()
+        (run / "watch-8.pid").unlink()
+        # and so does a $SECOPS/run that can't be listed
+        run.chmod(0)
+        self.addCleanup(run.chmod, 0o700)
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn(f"couldn't list {run} (EACCES), so whether `secstack watch` runs can't be told: nothing was "
+                      "exported or deleted", err)
+        rc, out, err, _ = self.cli()
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"running now: couldn't list {run} (EACCES), so whether `secstack watch` runs can't be told",
+                      out)
+        run.chmod(0o700)
+        self.assertEqual(self.cli("clear", "--yes")[0], 0)          # nothing left that may watch
+        self.assertEqual(len(self.folders()), 1)                    # the only export: this clear's
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows} - self.ids("guide", "answer", "code"))
+
+    def test_a_flow_or_watcher_that_starts_meanwhile_stops_the_delete(self):
+        self.db(after_export={"flows": [{"id": 14, "status": "running"}]})    # started after the first check
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("a flow or assistant started since the first check: nothing was deleted (the export stays)", err)
+        self.assertEqual(self.ops(), ["status", "export", "clear"])
+        (sql,) = self.sql("clear")
+        self.assertLess(sql.index("secstack-memory-busy"), sql.index("DELETE"))
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        self.db()
+        started = [[], [self.flow.Watcher("15", "`secstack watch` watches flow 15")]]
+        with mock.patch.object(self.flow, "_watchers", side_effect=started):     # one starts during the question
+            rc, out, err, _ = self.cli("clear", answers=["y"])
+        self.assertEqual(rc, 2)
+        self.assertIn("`secstack watch` watches flow 15: nothing was deleted (the export stays). A watcher ends by "
+                      "itself", err)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+
+    def test_a_failed_delete_says_it_was_one_transaction(self):
+        self.db(fail="clear")
+        rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("the delete didn't finish cleanly (psql in pgvector failed (exit 3)", err)
+        self.assertIn("either every exported row went or none did; `secstack memory` shows which", err)
+        self.assertNotIn("\x1b", err)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+        self.assertNotIn("stop", self.ops())            # psql ended by itself: nothing left to end in the database
+
+    def test_a_delete_secstack_stopped_waiting_for_is_ended_in_the_database(self):
+        # docker exec killed (its time limit here) doesn't stop psql in the container, which could commit later:
+        # clear ends every `secstack memory clear` session but its own first, and only then says what happened
+        self.db(sleep="clear", orphans=1)
+        with mock.patch.object(self.flow, "MEM_SQL_TIMEOUT_S", 3):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("the delete didn't finish cleanly (psql didn't finish within 3 s). It is one transaction: either "
+                      "every exported row went or none did; `secstack memory` shows which", err)
+        self.assertEqual(self.ops(), ["status", "export", "clear", "stop"])
+        (stop,) = self.sql("stop")
+        self.assertIn("SET application_name TO 'secstack memory stop';", stop)      # never itself
+        self.assertIn("SELECT json_build_object('stopped', count(*) FILTER (WHERE "
+                      "pg_catalog.pg_terminate_backend(pid)))::text FROM pg_catalog.pg_stat_activity WHERE "
+                      "application_name = 'secstack memory clear' AND pid <> pg_catalog.pg_backend_pid();", stop)
+        # when that can't run either, the message says the database may still be at it
+        self.db(sleep="clear", fail="stop")
+        with mock.patch.object(self.flow, "MEM_SQL_TIMEOUT_S", 3):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("either every exported row goes or none does, and pentagi's database may still be at it until "
+                      "its own time limits end it, within minutes: `secstack memory` shows which after that", err)
+        self.assertEqual(self.stored(), {r["id"] for r in self.rows})
+
+    def test_an_interrupted_or_unconfirmed_delete_says_what_happened(self):
+        kept = {r["id"] for r in self.rows} - self.ids("guide", "answer", "code")
+        # Ctrl-C while psql deletes: docker exec doesn't pass it on, so psql could still commit; clear ends it in the
+        # database first
+        with mock.patch.object(self.flow, "_mem_delete", side_effect=KeyboardInterrupt):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("interrupted during the delete. It is one transaction: either every exported row went or none "
+                      "did; `secstack memory` shows which", err)
+        self.assertEqual(self.ops(), ["status", "export", "stop"])
+        # a second Ctrl-C while it does: no waiting for that either, and the message says it may still be at it
+        with mock.patch.object(self.flow, "_psql_run", side_effect=KeyboardInterrupt):
+            self.assertIn("pentagi's database may still be at it", self.flow._settled(("postgres", "pentagidb"), True))
+        # a SIGTERM while psql deletes waits until the delete has ended and the export says so
+        real_delete, before = self.flow._mem_delete, set(self.folders())
+
+        def delete_after_sigterm(*args):
+            self.flow._on_sigterm(15, None)
+            return real_delete(*args)
+        with mock.patch.object(self.flow, "_mem_delete", delete_after_sigterm):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 143)
+        self.assertIn("Deleted 4 rows.", out)
+        self.assertEqual(self.stored(), kept)
+        (folder,) = set(self.folders()) - before
+        self.assertIn("4 of these rows were deleted from pentagi's memory", (folder / "SUMMARY.md").read_text())
+        # deleted, but the counts can't be read back: the message says the rows went
+        self.flow._TERM.update(exiting=False, pending=False)
+        self.rows.append(mem_row(30, "code", 9))
+        self.db()                       # every row back, and one more
+        real_state, reads = self.flow._mem_state, []
+
+        def state(login):
+            reads.append(login)
+            if len(reads) == 2:
+                raise self.flow.SyncError("psql in pgvector failed (exit 2): connection lost")
+            return real_state(login)
+        with mock.patch.object(self.flow, "_mem_state", state):
+            rc, out, err, _ = self.cli("clear", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("Deleted 5 rows.", out)
+        self.assertIn("the rows were deleted, but reading the counts back failed (psql in pgvector failed (exit 2): "
+                      "connection lost); `secstack memory` shows them", err)
+        self.assertEqual(self.stored(), kept)
+
+    def test_no_user_or_agent_text_reaches_sql(self):
+        evil = "x'); DELETE FROM flows; -- :evil \\! sh"
+        self.rows[0] = mem_row(1, "guide", evil, document=evil, question=evil)
+        self.rows.append(mem_row(9, "memory", evil))
+        self.db()
+        self.assertEqual(self.cli()[0], 0)
+        self.assertEqual(self.cli("export")[0], 0)
+        self.assertEqual(self.cli("clear", "--kind", "all", "--yes")[0], 0)
+        self.assertEqual(self.stored(), {self.rows[-2]["id"]})          # the other collection's row
+        self.db()
+        with mock.patch.object(self.flow, "_mem_delete", side_effect=KeyboardInterrupt):     # and the stop's script
+            self.assertEqual(self.cli("clear", "--yes")[0], 2)
+        self.assertEqual(self.ops(), ["status", "export", "status", "export", "clear", "status", "status", "export",
+                                      "stop"])
+        fixed = {"UTF8", "what", "type", "doc_type", "rows", "bytes", "flows", "flow_id", "langchain", "flow", "busy",
+                 "status", "created", "running", "assistant", "id", "collection", "cmetadata", "document", "deleted",
+                 "secstack-memory-busy", "guide", "answer", "code", "memory", "manual", "true", "hex", "stopped",
+                 "langchain_pg_embedding", "public.langchain_pg_embedding", "secstack-memory-schema",
+                 "secstack memory status", "secstack memory export", "secstack memory clear", "secstack memory stop"}
+        ids = rf"\{{{UUID_PATTERN}(,{UUID_PATTERN})*\}}"
+        sums = r"\{[0-9a-f]{64}(,[0-9a-f]{64})*\}"
+        for c in self.calls():
+            self.assertNotIn("DELETE FROM flows", json.dumps(c))
+            self.assertFalse([a for a in c["argv"] if a.startswith(("-c", "--command", "-f", "--file"))])
+            if c["sql"] is None:
+                continue
+            # only fixed literals, time limits and the exported ids and checksums; no backslash (a psql command)
+            # and no lone colon (a psql variable)
+            for lit in re.findall(r"'([^']*)'", c["sql"]):
+                self.assertTrue(lit in fixed or re.fullmatch(r"[0-9]+s", lit) or re.fullmatch(ids, lit)
+                                or re.fullmatch(sums, lit), lit[:60])
+            self.assertNotIn("\\", c["sql"])
+            self.assertIsNone(re.search(r"(?<!:):(?!:)", c["sql"]))
+
+    def test_help_says_what_is_bounded(self):
+        f = self.flow
+        doc = " ".join(f.__doc__.split())
+        self.assertIn(f"It stops at {f.MEM_ROWS_MAX} rows, {f.MEM_BYTES_MAX // 2**30} GiB of JSON Lines (or of psql's "
+                      f"answer), a {f.MEM_ROW_MAX // 2**20} MiB row or {f.MEM_TIME_LIMIT_S // 60} minutes", doc)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_secstack_hands_memory_to_secops_flow(self):
+        venv = self.secops / "venv" / "bin"
+        venv.mkdir(parents=True)
+        got = self.t / "flow-args"
+        (venv / "python3").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(got))}\n")
+        (venv / "python3").chmod(0o755)
+        env = dict(os.environ, SECOPS=str(self.secops), SECSTACK_GH=str(self.t), HOME=str(self.t))
+        secstack = str(REPO / "bin" / "secstack")
+        r = subprocess.run(["bash", secstack, "memory", "clear", "--kind", "memory", "--yes"], env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(got.read_text().splitlines(),
+                         [str(self.secops / "bin" / "secops-flow.py"), "memory", "clear", "--kind", "memory", "--yes"])
+        r = subprocess.run(["bash", secstack, "help"], env=env, capture_output=True, text=True, timeout=120)
+        self.assertIn("secstack memory [status]      what pentagi remembers across flows (pentagi running)", r.stdout)
+        self.assertIn("secstack memory clear [--kind K] [--yes]", r.stdout)
+        self.assertIn("code; --kind replaces that set", r.stdout)
+        self.assertIn("$SECOPS/reports/memory-<time>-<random>", r.stdout)
+        self.assertIn("Before comparing models on pentagi flows (the Lab benchmark\n", r.stdout)
+        self.assertIn("template; bench doesn't need it): memory clear, then lab reset", r.stdout)
 
 
 # --------------------------------------------------------------------------- shell functional tests

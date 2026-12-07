@@ -170,6 +170,10 @@ elif cmd == "events":                                  # one line per container 
         pass
     sys.exit(1)
 elif cmd == "compose":
+    # what Compose would read from the shell over pentagi's .env: one name per line
+    if os.getcwd().endswith("/pentagi"):
+        with open(os.path.join(S, "compose_env"), "a") as f:
+            f.write("".join(k + "\n" for k in sorted(os.environ) if k.startswith(("DOCKER_", "PENTAGI_"))))
     # pentagi creating one more terminal while `compose stop` runs (the race pentagi_down must close)
     if os.path.exists(os.path.join(S, "compose_stop_spawns")) and "stop" in a and os.getcwd().endswith("/pentagi"):
         simlib.add("pentagi-terminal-8", {"restart": "on-failure:5"})
@@ -285,6 +289,7 @@ before(){ # before FILE REGEX1 REGEX2 DESCRIPTION: both appear, the first one ea
 fake_guard(){ "$T/fakeguard/secstack" _restart-guard & VICTIMS="$VICTIMS $!"; echo $! > "$SECOPS/run/restart-guard.pid"; }
 fake_watcher(){ bash -c 'exec -a "python3 secops-flow.py watch 5 --down" sleep 300' & VICTIMS="$VICTIMS $!"; echo $! > "$SECOPS/run/watch-5.pid"; }
 D=$(printf '%064d' 1)
+KALI=$(grep '^KALI_PENTEST_IMAGE=' "$SRC_REPO/upstream/images.lock" | cut -d= -f2-)   # what pentagi's .env must name
 ORIGINS_OK='[http://localhost https://localhost http://localhost:* https://localhost:* http://127.0.0.1 https://127.0.0.1 http://127.0.0.1:* https://127.0.0.1:* http://0.0.0.0 https://0.0.0.0 http://0.0.0.0:* https://0.0.0.0:* app://* file://* tauri://* vscode-webview://* vscode-file://*]'
 server_log(){ # server_log FILE "KEY:VALUE ..." ORIGINS [" KEY:VALUE ..." after OLLAMA_ORIGINS]
   mkdir -p "$(dirname "$1")"
@@ -314,7 +319,8 @@ EOF
   printf '{"installed":{"qwen-a":{"digest":"%s"}}}\n' "$D" > "$SECOPS/configs/models.selected.json"
   echo strict > "$SECOPS/configs/scope.mode"
   printf '%s\n' DOCKER_NETWORK=pentest-net DOCKER_INSIDE=false DOCKER_NET_ADMIN=false \
-    DOCKER_IMAGE_SELECTION_MODE=fixed PENTAGI_LISTEN_IP=127.0.0.1 DOCKER_PUBLIC_IP=127.0.0.2 > "$PD/.env"
+    DOCKER_IMAGE_SELECTION_MODE=fixed PENTAGI_LISTEN_IP=127.0.0.1 DOCKER_PUBLIC_IP=127.0.0.2 \
+    "DOCKER_DEFAULT_IMAGE_FOR_PENTEST=$KALI" "DOCKER_DEFAULT_IMAGE=$KALI" > "$PD/.env"
   cp "$SRC_REPO/upstream/pentagi/docker-compose.override.yml" "$PD/docker-compose.override.yml"
   echo 'POSTGRES_PASSWORD=x' > "$AD/.env"; echo 'SEARXNG_SECRET=ab' > "$SECOPS/env/searxng.env"
   chmod 600 "$PD/.env" "$AD/.env" "$SECOPS/env/searxng.env"; chmod 700 "$SECOPS" "$SECOPS/env" "$PD" "$AD"
@@ -385,6 +391,25 @@ expect 1 ".env: an export line Compose honours is read" "DOCKER_INSIDE is not fa
 baseline; printf '  DOCKER_NETWORK: bridge\n' >> "$PD/.env"; run audit; expect 1 ".env: KEY: value with leading spaces is read" "DOCKER_NETWORK is not pentest-net"
 baseline; grep -v NET_ADMIN "$PD/.env" > "$T/e" && cat "$T/e" > "$PD/.env"; run audit; expect 1 ".env: DOCKER_NET_ADMIN must be false" "DOCKER_NET_ADMIN is not false"
 baseline; echo 'DOCKER_IMAGE_SELECTION_MODE=any' >> "$PD/.env"; run audit; expect 1 ".env: any image mode but fixed fails" "DOCKER_IMAGE_SELECTION_MODE is not fixed"
+# When pentagi can't pull a terminal's image or create the container, it uses DOCKER_DEFAULT_IMAGE (debian:latest if empty)
+baseline; grep -v '^DOCKER_DEFAULT_IMAGE=' "$PD/.env" > "$T/e" && cat "$T/e" > "$PD/.env"; run audit
+expect 1 ".env: no DOCKER_DEFAULT_IMAGE (pentagi's debian:latest fallback) fails" "DOCKER_DEFAULT_IMAGE is not the Kali image"
+baseline; echo 'DOCKER_DEFAULT_IMAGE=debian:latest' >> "$PD/.env"; run audit
+expect 1 ".env: a fallback image other than the lock's Kali image fails" "DOCKER_DEFAULT_IMAGE is not the Kali image"
+baseline; echo 'DOCKER_DEFAULT_IMAGE_FOR_PENTEST=vxcontrol/kali-linux' >> "$PD/.env"; run audit
+expect 1 ".env: a terminal image other than the lock's (its tag) fails" "DOCKER_DEFAULT_IMAGE_FOR_PENTEST is not the Kali image"
+present "$T/out" "pentagi has no other image to fall back to" "...and the fallback image, still the lock's, is checked on its own"
+# A lock with no usable Kali image leaves nothing to compare the two keys with: the audit fails, not skips them.
+mkdir "$T/repo2" && cp -R "$SRC_REPO/bin" "$SRC_REPO/scripts" "$SRC_REPO/upstream" "$SRC_REPO/configs" "$T/repo2/"
+grep -v '^KALI_PENTEST_IMAGE=' "$SRC_REPO/upstream/images.lock" > "$T/repo2/upstream/images.lock"
+baseline; bash "$T/repo2/bin/secstack" audit >"$T/out" 2>&1; rc=$?
+expect 1 ".env: a lock without a valid Kali image fails the image checks" "has no valid KALI_PENTEST_IMAGE"
+absent "$T/out" "pentagi's terminals run the Kali image" "...and doesn't pass the terminal image unchecked"
+present "$T/out" "checkout -- upstream/images.lock" "...and says to restore the tracked lock"
+# setup renders the .env from that lock, so it can't be the fix pentagi names for it
+baseline; bash "$T/repo2/bin/secstack" pentagi >"$T/out" 2>&1; rc=$?; rm -rf "$T/repo2"
+expect 1 "pentagi refuses a lock without a valid Kali image" "refusing to start pentagi; fix what is listed above"
+absent "$T/out" "re-applies secstack's settings" "...and doesn't send you to setup for it"
 baseline; echo 'PENTAGI_LISTEN_IP=' >> "$PD/.env"; run audit; expect 1 ".env: an empty PENTAGI_LISTEN_IP fails" "PENTAGI_LISTEN_IP is not 127.0.0.1"
 baseline; echo 'DOCKER_PUBLIC_IP=127.0.0.1' >> "$PD/.env"; run audit; expect 1 ".env: terminal ports on 127.0.0.1 fail" "DOCKER_PUBLIC_IP is not 127.0.0.2"
 baseline; grep -v PUBLIC_IP "$PD/.env" > "$T/e" && cat "$T/e" > "$PD/.env"; run audit; expect 1 ".env: DOCKER_PUBLIC_IP must be set" "DOCKER_PUBLIC_IP is not 127.0.0.2"
@@ -486,7 +511,24 @@ absent "$SIM/docker.log" "stop" "...and nothing was stopped"
 absent "$SIM/docker.log" "desktop" "...and Docker kept running"
 baseline; echo 'export DOCKER_INSIDE=true' >> "$PD/.env"; run pentagi
 expect 1 "pentagi refuses an unsafe .env" "refusing to start pentagi"
+present "$T/out" "re-applies secstack's settings" "...and names setup as the fix for the .env"
 absent "$SIM/docker.log" "compose" "...before stopping ARTEX or starting anything"
+baseline; echo 'DOCKER_DEFAULT_IMAGE=' >> "$PD/.env"; run pentagi
+expect 1 "pentagi refuses a .env that would fall back to debian:latest" "DOCKER_DEFAULT_IMAGE is not the Kali image"
+absent "$SIM/docker.log" "compose" "...before stopping ARTEX or starting anything"
+# What the audit read is what pentagi gets: Compose runs it without the checked keys in its environment.
+baseline; rm "$SIM/docker_up" "$SIM/ollama_up"
+env DOCKER_INSIDE=true DOCKER_NET_ADMIN=true DOCKER_NETWORK=bridge DOCKER_IMAGE_SELECTION_MODE=llm \
+  DOCKER_DEFAULT_IMAGE_FOR_PENTEST=debian:latest DOCKER_DEFAULT_IMAGE=debian:latest PENTAGI_LISTEN_IP=0.0.0.0 \
+  DOCKER_PUBLIC_IP=0.0.0.0 bash "$S" pentagi >"$T/out" 2>&1; rc=$?
+expect 0 "pentagi starts with the checked keys exported in the shell" "pentagi on https://127.0.0.1:8443"
+if [ -f "$SIM/compose_env" ]; then
+  for k in DOCKER_INSIDE DOCKER_NET_ADMIN DOCKER_NETWORK DOCKER_IMAGE_SELECTION_MODE DOCKER_DEFAULT_IMAGE_FOR_PENTEST \
+           DOCKER_DEFAULT_IMAGE PENTAGI_LISTEN_IP DOCKER_PUBLIC_IP; do
+    if grep -qx "$k" "$SIM/compose_env"; then bad "Compose got $k from the shell"; else ok "Compose doesn't get $k from the shell"; fi
+  done
+else bad "no record of the environment Compose ran pentagi with"; fi
+run stop
 baseline; rm "$PD/docker-compose.override.yml"; run pentagi; expect 1 "pentagi refuses without its restart override" "docker-compose.override.yml (restart: no) is missing"
 baseline; echo 'services: {}' > "$PD/docker-compose.override.yml"; run pentagi
 expect 1 "pentagi refuses an override that isn't the one secstack ships" "isn't the one secstack ships (./setup.sh --only upstream"

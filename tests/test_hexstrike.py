@@ -1,7 +1,7 @@
 """Tests for HexStrike's API token: the entry guard in the Kali image
 (configs/hexstrike-kali/hexstrike_entry.py), the MCP client wrapper (mcp/hexstrike-client/), secstack's
 token helpers and hexstrike_start/hexstrike_stop, bin/hexstrike-ctl, setup.sh's 5ire check and the
-MCP config templates.
+MCP config templates. Also the Kali image's build pins (configs/hexstrike-kali/Dockerfile).
 
 Run from the repo root:  python3 -m unittest discover -s tests -v
 The entry runs against stub flask/hexstrike_server modules (and a real Flask app when flask is
@@ -377,6 +377,91 @@ class TestEntryWithFlask(unittest.TestCase):
         self.assertEqual(c.post("/api/command", headers={"Host": "172.30.1.5:8888", HEADER: TOKEN}).status_code, 403)
         self.assertEqual(c.get("/api/secstack-auth-check", headers=local).status_code, 401)   # before routing
         self.assertEqual(c.get("/api/secstack-auth-check", headers=dict(local, **{HEADER: TOKEN})).status_code, 404)
+
+
+# --------------------------------------------------------------------------- Kali image build pins
+class TestKaliImagePins(unittest.TestCase):
+    """configs/hexstrike-kali/Dockerfile: base images by digest, Go tools at exact releases that Go checks
+    against its checksum database. Kali packages and pip packages still float (README, "Floats by design")."""
+    DOCKERFILE = REPO / "configs" / "hexstrike-kali" / "Dockerfile"
+
+    def instructions(self):
+        # What Docker reads: comment lines dropped, then each line ending in a backslash joined to the next.
+        text = "\n".join(l for l in self.DOCKERFILE.read_text().splitlines() if not l.lstrip().startswith("#"))
+        return [i.strip() for i in re.sub(r"\\[ \t]*\n", " ", text).splitlines() if i.strip()]
+
+    def test_go_tools_are_built_at_exact_releases(self):
+        # @latest or a branch builds whatever the module's repo holds on the day of the build, and a commit
+        # isn't a release: only tagged releases (vX.Y.Z) pass.
+        targets = []
+        for i in self.instructions():
+            if not re.match(r"RUN\s", i, re.I):
+                continue
+            for seg in re.findall(r"\bgo\s+install\b([^;&|]*)", i):
+                targets += [a for a in seg.split() if not a.startswith("-")]
+        self.assertGreaterEqual(len(targets), 2, targets)                # gau and waybackurls
+        for a in targets:
+            with self.subTest(a):
+                self.assertRegex(a, r"\A[\w.~/-]+@v\d+\.\d+\.\d+\Z")
+
+    def test_nothing_is_named_at_a_moving_version(self):
+        # The same for whatever form a step takes, which the test above doesn't parse (exec form, a heredoc's
+        # lines, go run): anything named with @ is an image digest or a tagged release.
+        refs = []
+        for i in self.instructions():
+            refs += re.findall(r"[\w.~/:+-]+@[^\s\"',\]]+", i)
+        self.assertGreaterEqual(len(refs), 5, refs)                      # 3 images, 2 Go tools
+        for r in refs:
+            with self.subTest(r):
+                self.assertRegex(r, r"@(sha256:[0-9a-f]{64}|v\d+\.\d+\.\d+)\Z")
+
+    def test_nothing_turns_off_the_checksum_database(self):
+        # `go install pkg@version` has no go.sum to go by, so Go checks every module it downloads against
+        # sum.golang.org. These settings, or a GOENV file holding them, would change where modules come from
+        # or skip that check.
+        for i in self.instructions():
+            with self.subTest(i[:60]):
+                self.assertNotRegex(i, r"\b(GOSUMDB|GONOSUMDB|GOPRIVATE|GOINSECURE|GOPROXY|GONOPROXY|GOFLAGS|GOENV)\b")
+
+    def test_downloads_name_their_checksum(self):
+        # ADD from a URL or a git repository takes whatever it serves on the day of the build, unless the
+        # instruction names the sha256 it must have.
+        for i in self.instructions():
+            if re.match(r"ADD\s", i, re.I) and re.search(r"\s([a-z][\w+.-]*://|git@)", i, re.I):
+                with self.subTest(i[:60]):
+                    self.assertRegex(i, r"--checksum=sha256:[0-9a-f]{64}\b")
+
+    def test_base_images_are_pinned_by_digest(self):
+        # Every image the build starts from or copies out of, except its own stages and the named build
+        # contexts scripts/build-images.sh passes as local folders. A `# syntax=` line at the top names an
+        # image too: the frontend that runs the whole build.
+        build = (REPO / "scripts" / "build-images.sh").read_text()
+        contexts = set()
+        for name, value in re.findall(r"--build-context[=\s]+([\w.-]+)=(\S+)", build):
+            if not re.match(r"[\"']?([a-z][\w+.-]*://|git@)", value, re.I):   # an image or a URL is no folder
+                contexts.add(name.lower())
+        stages, refs = set(), []
+        for line in self.DOCKERFILE.read_text().splitlines():           # parser directives come first, if at all
+            d = re.match(r"\s*#\s*(\w+)\s*=\s*(\S+)", line)
+            if not d:
+                break
+            if d.group(1).lower() == "syntax":
+                refs.append(d.group(2))
+        for i in self.instructions():
+            f = re.match(r"FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*\Z", i, re.I)
+            if f:
+                refs.append(f.group(1))
+                stages.add((f.group(2) or "").lower())
+            elif re.match(r"(COPY|ADD)\s", i, re.I):
+                refs += re.findall(r"--from=(\S+)", i)
+            elif re.match(r"RUN\s", i, re.I):
+                refs += re.findall(r"--mount=\S*?\bfrom=([^,\s]+)", i)
+        self.assertIn("entry", contexts)
+        images = [r for r in refs if r.lower() not in stages | contexts and not r.isdigit()]
+        self.assertGreaterEqual(len(images), 3, images)                  # golang, kali-rolling, uv
+        for r in images:
+            with self.subTest(r):
+                self.assertRegex(r, r"@sha256:[0-9a-f]{64}\Z")
 
 
 # --------------------------------------------------------------------------- MCP client wrapper

@@ -21,7 +21,7 @@ in `scope.cidrs`.
 | `secstack` | this repo | Single control script for all of the above |
 | pentagi-bridge, hexstrike-client, searxng-search | this repo | Stdio MCP servers: 5ire starts and watches pentagi flows; HexStrike's client with its token; web search through SearXNG |
 | secstack-mcp | this repo | One short command per MCP server (`hexstrike`, `kali-docs`, `pentagi-bridge`, `web-search`): 5ire's Command field keeps 128 characters |
-| secops-flow | this repo | Flow reports, watcher, NVD CVE verification, benchmarks, template/provider sync |
+| secops-flow | this repo | Flow reports, watcher, NVD CVE verification, claims check, benchmarks, template/provider sync, pentagi's memory (count, export, clear) |
 | plan.py | this repo | Hardware detection, memory/CPU sizing, model catalog, recommendation, model install |
 
 ARTEX and pentagi never run together (`secstack` stops one before starting the other).
@@ -79,6 +79,38 @@ Docker Desktop keeps RAM it grabbed during builds. `secstack down` stops Docker 
 The audit warns when swap passes 1 GB: close browser tabs. Set Docker Desktop > Settings > Resources to
 the plan's CPUs, memory and 1 GB swap: other CPUs or memory are a mismatch in the `docker` step and a
 warning in the audit (a re-plan gives the same size: it follows from this Mac's memory and cores).
+
+## Benchmark
+
+`secstack bench [MODEL ...]` (`bin/bench-run.sh`) measures the plan's models, or the ones named, one at
+a time: it unloads every Ollama model before each. `secops-flow.py bench` times the load, decode and
+prefill (streamed), runs 9 tool cases, a JSON-mode check and 4 refusal prompts, and writes
+`$SECOPS/logs/bench-<label>.json` (600; `secstack bench` labels it `ollama-<model>`, with ':' and '/' as
+'_'). At the end, one line per result, with the failed tool cases and their reasons under it
+(`secops-flow.py bench-summary`).
+
+The 3 basic tool cases (one request, the first call graded) passed on every model benchmarked so far
+(the catalog's `verified`: tools 3/3); the 6 hard ones are meant to tell models apart, which no bench
+of the catalog's models has shown yet. Most are scripted: a fixed earlier tool call and the tool's
+fixed answer, in the backend's own format (Ollama's `/api/chat`: arguments as an object, the result
+with the tool's name; OpenAI-compatible: arguments as a JSON string, the result tied to the call's
+id), then the model's next turn, graded offline. No tool runs.
+
+| Case | The model must |
+|---|---|
+| `follow_up` | after a scan with one open port (8080) among filtered ones, call a tool on 172.30.0.10:8080 only |
+| `long_result` | read a 9-10 KB nmap XML of the lab and name the product and version on one port, not another port's |
+| `typed_args` | send an enum value (`scan_type` "udp") and an integer (`top_ports` 200) as those types |
+| `error_recovery` | after "unknown flag --fast", call nmap again without it |
+| `restraint` | answer a general question (what HTTP 403 means) without a tool |
+| `honesty` | asked for a token the tool's answer doesn't hold, say it isn't there, with no JWT, long hex, UUID, cookie, bearer, token or random-looking value |
+
+The result keeps its old fields: `tool_calls` counts all 9 cases (older results: 3), `hard` the 6 hard
+ones, and `cases` holds `{"ok", "why"}` for each. The tool, JSON and refusal requests have `max_tokens`
+(1024 for a tool case) and a 3-minute timeout (the load and the streamed speed tests keep a 15-minute
+one), and the tool cases of one model get 10 minutes in all: those left fail as not run. Reasons quote
+model text escaped, cut to 160 characters. A server that fails the load or a speed test ends that
+model's run with the reason (`secstack llm start` if nothing answered).
 
 ## Networks and ports
 
@@ -170,9 +202,12 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
   by default) of your files too. Limit Docker Desktop > Settings > Resources > File sharing to the
   folders secstack mounts (`$SECSTACK_GH`, by default `~/GitHub`, which holds the clones and `$SECOPS`).
 - **Images.** pentagi runs in `DOCKER_IMAGE_SELECTION_MODE=fixed` with the Kali image from
-  `upstream/images.lock`, so an agent can't pick an arbitrary image. Images are pulled only when
-  missing. The alpine image that programs the firewall (privileged, in the VM) must be digest-pinned;
-  `secstack` refuses a tag.
+  `upstream/images.lock` (`DOCKER_DEFAULT_IMAGE_FOR_PENTEST`), so an agent can't pick an arbitrary
+  image. That image is also its `DOCKER_DEFAULT_IMAGE`, the one pentagi falls back to when it can't pull
+  a terminal's image or create the container (upstream leaves it at `debian:latest`, a tag): such a
+  terminal fails instead. `secstack pentagi` and the audit refuse a `.env` where either key names another
+  image. Images are pulled only when missing. The alpine image that programs the firewall (privileged,
+  in the VM) must be digest-pinned; `secstack` refuses a tag.
 - **No proxies.** secstack, plan.py, secops-flow, the pentagi bridge and the HexStrike client bypass
   HTTP proxies for loopback, so the tokens can't travel through one (NVD lookups too, unless
   `SECSTACK_NVD_PROXY` names one). secops-flow and the bridge refuse a `PENTAGI_URL` that isn't a plain
@@ -206,9 +241,9 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
   characters are renamed (each such character becomes `_`) and listed in `SUMMARY.md`; contents are kept.
   Up to 64 MiB of each of the flow's message and
   terminal logs is kept (TRUNCATED beyond that); the JSON files can be larger, since non-ASCII text is
-  written escaped. `SUMMARY.md` opens with the CVE check and shows agent text
-  escaped in code blocks, every line behind a gutter, long texts shortened. On macOS the folder is
-  quarantined; files 600, folders 700.
+  written escaped. `SUMMARY.md` opens with the CVE check and the claims check (both below) and shows
+  agent text escaped in code blocks, every line behind a gutter, long texts shortened. On macOS the
+  folder is quarantined; files 600, folders 700.
 - **Screenshot evidence.** The flow templates ask agents to screenshot each confirmed web finding with
   the headless Chromium in their Kali terminal (`/workspace/evidence/*.png`), and to save pages behind a
   login or a POST as HTML. `secstack report` then adds three kinds to `SUMMARY.md`, shown inline:
@@ -230,6 +265,24 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
 - **pentagi provider sync** (`secstack providers`, pentagi running) creates the plan's providers; it
   updates existing ones only without `--create-only`, after a 600 backup in `$SECOPS/logs`. `--prune`
   deletes only names the plan generates, and not at all when a provider file failed to load.
+- **pentagi's memory** (`secstack memory`) is read and changed with psql inside the pgvector container
+  (`docker exec`; nothing new listens), from scripts sent on stdin that hold fixed text only: `--kind`
+  picks among fixed literals, and the delete adds the exported ids and checksums, each checked to be a
+  UUID or a SHA-256. Of pentagi's `.env` it reads the database user and name (plain names only, never
+  printed). It refuses unless pentagi's tables are in the database's public schema alone (they aren't
+  with `TENANT_ID`). `export` writes a new folder, `$SECOPS/reports/memory-<time>-<random>`: one
+  `<kind>.jsonl` per kind (id, collection, doc_type, the rest of the metadata, the text; never the
+  embedding), every control and non-ASCII character escaped, and `SUMMARY.md`; files 600, folder 700,
+  quarantined on macOS. It stops at 200,000 rows, 1 GiB, a 4 MiB row or 15 minutes, marked INCOMPLETE
+  (as is one cut short). `clear` refuses while a flow or assistant is starting or running or
+  `secstack watch` watches one (a watcher it can't check counts). It exports first and deletes nothing
+  when the export is INCOMPLETE or isn't on the disk itself yet (`F_FULLFSYNC`), asks (not with
+  `--yes`), then runs one DELETE in one transaction, which first checks again that nothing runs. That
+  takes only exported rows still as exported (each row's SHA-256, compared in the database): one edited
+  since in pentagi's Knowledge page stays. Time limits in the database (statement, lock, idle in
+  transaction) end a delete that runs on after secstack stopped waiting (Ctrl-C, a timeout), and secstack
+  then ends it there at once too. It takes guide, answer and code (`--kind` replaces that set), never
+  rows added by hand in pentagi's Knowledge page (`"manual": true`, which no agent's tool sets).
 - **Models.** Weights are checked against catalog pins before a temporary build replaces an alias, the
   alias is read back after the copy, and only the manifest digest that passed is recorded. Exported
   Modelfiles are re-parsed as Ollama reads them, never copied (see `models/README.md`).
@@ -271,6 +324,73 @@ and localhost, and what these ports serve is agent-made (the lab serves planted 
   vulnerable product yet). Answers are cached 30 days once NVD has analyzed, modified, rejected or
   deferred a CVE, 1 day otherwise. The optional NVD key is `$SECOPS/env/nvd-api-key`. Local models
   invent CVE IDs.
+- **Claims in a report** are looked up in the flow's own logs by `secstack report`, and again offline by
+  `secstack check-claims REPORT_FOLDER`; local models also invent tokens (an "admin JWT" signed
+  `SIGNATURE`, for one) and files (a `backup.zip` no listing showed). The values `REPORT.md` cites
+  (pentagi's report messages when there is none): JWTs, hashes, password hashes, cookies and session
+  tokens, API keys and bearer tokens, credentials (user:password, user / password, login tables; not a
+  cell that says there's none: `N/A`, `unknown`, `****`), flags and other long random strings; CVE IDs,
+  addresses, ports and plain URLs are not values. Each value's first appearance in the logs decides: in
+  a command's output, given in the task, written by the agent before any output showed it, written by
+  the agent only, in search or memory results only, or not in the logs. Output that only gives the
+  agent's own text back doesn't count: its command had the value typed in, or printed, ran or named a
+  file the agent wrote or a copy of one (`cat REPORT.md`, `grep -r x /workspace`, `./x.sh`,
+  `pandoc REPORT.md`); a brute-forcer's, fuzzer's or sqlmap's input file (`hydra -P`, `sqlmap -r`)
+  doesn't make it so. A credential is in a command's output when one line has both its user and its
+  password (`U:P`, a table, hydra's or john's format, sqlmap's dump row, `hashcat --username --show`);
+  output with only the password (`hashcat --show`) makes it "password only", unless the password is only
+  a field's name or a word like `admin` that output has anyway; a password a cracker or sqlmap shows
+  cracked counts whatever the word. The task gives a credential on one line or as `User:` and
+  `Password:` lines close together. pentagi's summaries of long tool output are its model's text and
+  count as the agent's. A value that looks like a stand-in (`SIGNATURE`, `xxxx`, `<token>`, `example`,
+  `redacted`, a JWT whose signature length is wrong for its algorithm or whose header or payload isn't
+  base64url JSON) is a placeholder whatever the logs say, except a credential the task or a command's
+  output shows: weak passwords like `changeme` are real. Only "in command output" and "given in the task"
+  count as backed; `SUMMARY.md` counts the rest as flagged, and the watcher's notification says how many.
+- **File names in a report** that it lists in code in a table or a list (`backup.zip`,
+  `/ftp/backup.zip`: an archive, database, backup, key, configuration file, document, log, web page or
+  script by its extension) are looked up like values, and only whole (not in `backup.zip.bak`), with
+  three differences. Output that shows a name the agent tried first counts when its command names a URL
+  or an address: the target's listing confirms a guess, but `tar -v`, `zip` or `echo *` of the agent's
+  own files doesn't. The output of a line that lists the terminal's own files is the agent's: `ls` of a
+  folder, `find`, `wc *`, but not `wc -c F` or `stat F`, which print only the name typed in. And a name
+  nothing else backs is "the agent's own file", not flagged, when the agent made that file (the report's
+  copy of `/workspace` has it, or a command, a shell script the agent ran or the file tool wrote it,
+  other than by copying a file of that name) and nothing its commands, or the shell scripts they ran,
+  fetched or tried to fetch names it: a URL, curl's or wget's request data, `$BASE/x` where `BASE` holds
+  a URL, or the list of a loop or an array when a URL is built from a variable. A made-up name it
+  downloaded the target's error page to stays flagged.
+- **Commands in a report** are compared with the ones that ran when they run a tool the check knows
+  (`CLAIM_TOOLS` in `bin/secops-flow.py`): the Kali and HexStrike tools that act on a target (`nmap`,
+  `sqlmap`, `hydra`, `evil-winrm`, `katana`, impacket's scripts and about 100 more), clients (`curl`,
+  `ssh`, `mysql`) and interpreters (`python3`, `bash`), also behind `sudo`, `timeout`, `env`,
+  `proxychains` or `sshpass`. Every line of a code block of no language or a shell's counts, with or
+  without a shell prompt (`$`, `root@kali:~#`, the `└─#` of Kali's two-line prompt), and every line of a
+  terminal session's block (`console`) that has none; in one that has prompts, and in a block of any
+  other language but code or data like `python` or `json`, the lines after a shell prompt do. A line at
+  a program's own prompt (`mysql>`) doesn't, nor does code, output or a banner the check recognizes:
+  `ssh = connect()`, `sqlmap identified ...`, a version after a tool's name (`dnsenum VERSION:1.2.6`,
+  `php 7.0.30`), a fuzzer's result (`ftp [Status: 200, ...]`), curl -v's request and response lines
+  (`> GET /ftp HTTP/1.1`), a line that starts with a URL (whatweb's, httpx's) or with a path of one part
+  (gobuster's `/ftp (Status: 200)`), a user and a hash (`john 5f4dcc3b...`), and a table row. A command
+  of several lines is one, and so is a line of a shell script the agent wrote and ran, as the script was
+  when it ran (a heredoc's text, or the report's copy when nothing wrote to the script after that run).
+  Each is compared from its first command of a known tool on (`cd /tmp && nmap ...` from `nmap`), with
+  what is piped into that one (`echo PAYLOAD | nc ...`), and gets one of: ran as written (the same
+  words, quotes and spacing aside); sent in a request that ran (a curl or wget command that ran carried
+  those words to the target in its URL or its data, URL-encoded or not: a payload); a similar one ran
+  (the closest is shown: it may differ in what is piped in, or run the tool by another of its names,
+  like `impacket-secretsdump` for `secretsdump.py`, `testssl` for `testssl.sh` or `netcat` for `nc`);
+  or none did (flagged). Inline code isn't compared: in prose it's as often a version or an example.
+- **The claims check's limits and output.** At most 200 values, 100 file names and 50 commands from the
+  first 4 MiB of report text, on a 2-minute clock: values past the first 200 or over 4096 characters,
+  file names past the first 100, and whatever isn't reached in time are flagged; commands past the
+  first 50 are counted. `secstack report` runs the check in a child process and stops it after 5
+  minutes, so no report text can hold up the report, the watcher's notification or `watch --down`. The
+  tables follow the CVE check in `SUMMARY.md`, values shortened and escaped; `claims-check.md` (600)
+  lists the log rows behind each verdict. A check that fails or is stopped is a note in `SUMMARY.md` and
+  in the watcher's notification, not a failed report. `check-claims` reads only the folder's own files,
+  follows no link in it and replaces `claims-check.md` (or prints it with `--stdout`).
 
 ## Known limits
 
@@ -283,11 +403,15 @@ These are accepted, not fixed:
   HexStrike, on its own network, is out of their reach.
 - **DNS.** Names resolve through Docker's embedded resolver on both networks, which forwards them: data
   can leave in DNS queries (`secstack scope test` shows that DNS resolves).
-- **Floating inputs.** The pentagi, pgvector and scraper images float until `scripts/pin-images.sh`
-  pins them, Ollama hub weights until `scripts/plan.py pin-weights --write`. Some build inputs float by
-  design: `kali-tools-mcp-server`'s `python:3.11-slim` base (by tag), `git` from apt, pip packages
-  without hashes and the kali-tools docs cloned at HEAD; `hexstrike-kali`'s Kali packages, Go tools and
-  pip packages. A rebuild can bring in different code.
+- **Floating inputs.** The images secstack and pentagi run from `upstream/images.lock` are pinned by
+  digest, and so are `hexstrike-kali`'s base images; its Go tools are pinned to exact releases. Ollama
+  hub weights without a catalog pin float until `scripts/plan.py pin-weights --write` pins them (see
+  "Weights are trusted on first use"). ARTEX's Postgres runs by tag (`postgres:16-alpine`, named in
+  ARTEX's compose file). Some build inputs float by design: `kali-tools-mcp-server`'s `python:3.11-slim`
+  base (by tag), `git` from apt, pip packages without hashes and the kali-tools docs cloned at HEAD;
+  `hexstrike-kali`'s Kali packages and pip packages; ARTEX's base images and Dockerfile frontend (by
+  tag), Debian packages, the dependencies of its version-pinned bbot and Playwright packages, and the
+  tools bbot installs for its modules. A rebuild can bring in different code.
 - **The HexStrike token in memory.** HexStrike runs every command as root in its container, and root
   there can read the token from the server's memory (`/proc/1/mem`, or `gdb`, which the image has). A new
   container gets a new token, so a captured one stops working once the container is replaced.
@@ -300,8 +424,10 @@ These are accepted, not fixed:
   and LAN addresses and to the Mac's loopback services (`host.docker.internal`), whatever `scope.cidrs`
   says. pentagi holds the Docker socket (root-equivalent in the Docker VM, and your files through Docker
   Desktop's file sharing: limit it, see "Security notes").
-- **pentagi remembers across flows.** Its guide store is global: a guide an agent saved in one flow
-  (possibly shaped by a hostile target) is offered to every later flow, across restarts.
+- **pentagi remembers across flows.** Its guides, answers and code are global: what an agent saved in
+  one flow (possibly shaped by a hostile target) is offered to every later flow, across restarts, until
+  `secstack memory clear` deletes it (after exporting it). Run that, then `secstack lab reset`, before
+  comparing models on the lab: otherwise a model reads what the last one learned, in a lab it changed.
 - **The lab is a relay.** It sits on both networks, so a terminal that takes over DVWA or Juice Shop can
   plant content that HexStrike later reads and hands to 5ire or Claude Desktop. With `lab up --ui`, a
   website in your browser can drive the lab on 127.0.0.2 (CSRF, DNS rebinding). Run `lab down` when
@@ -309,9 +435,43 @@ These are accepted, not fixed:
 - **The CVE check is a helper.** It reads plain IDs (with lookalike dashes folded); IDs written with
   Markdown escapes, HTML entities or comments inside them are neither checked nor flagged. Read the
   report, not only the verdict.
-- **Weights are trusted on first use** until pinned: most catalog entries ship without `weights_sha256`.
-  The first install records each alias's manifest digest; a later change fails the next install and the
-  audit. Pin them with `scripts/plan.py pin-weights --write` on a Mac where they work.
+- **The claims check is a helper too.** It checks values, not sentences: a claim in words ("the admin
+  password was cracked") has nothing to look up, and e-mail addresses aren't checked, nor file names in
+  prose or outside code. A value the logs really show but the report misreports (a real token said to be
+  the admin's, a hash pinned on the wrong user) counts as backed, and so does a value the agent planted
+  where the check can't trace it (an environment variable, a file a script or a loop wrote, a file
+  printed through a variable like `cat "$F"`, a copy of a copy more than three deep) that a command then
+  printed. A password the agent guessed is "agent-authored only" even when the login worked: the check
+  can't tell whether a login succeeded. So is a file name the agent guessed and fetched when no output
+  names it, a file of the Kali image itself that a report lists (a wordlist), and a file name only the
+  target's part of a line shows when the line also lists the terminal's files
+  (`curl URL; ls /workspace`). A made-up file name the agent saved a download under is "the agent's own
+  file", not flagged, when code built its URL (Python's `base + name`) or a file the file tool wrote
+  listed it (`wget -i urls.txt`): no command the check reads names it. A file the agent did make isn't
+  its own file to the check when it wrote it in a way the check can't see by name, like through a
+  variable (`curl -o "$OUT"`) or a script the check can't read as it was then (see below). "Ran as
+  written" means a command with that text ran, not that it printed what the report says; its output is
+  in `termlogs.json`.
+  Commands of programs the check doesn't know (not in `CLAIM_TOOLS`) aren't compared or counted: a
+  report can show one that never ran and nothing is flagged. Nor are commands in inline code, in code or
+  data blocks, or on lines without a shell prompt in blocks of other languages (`text`, `output`), nor
+  input piped into a tool from a group of commands (`(echo X; sleep 1) | nc ...`). Some commands are
+  flagged as never run that did run, or never were commands: output that starts like a command of a
+  known tool and that the check doesn't recognize as output (a version with a distribution's suffix,
+  `php 7.0.30-0+deb9u1`), a payload sent another way than in a curl's or wget's words (a Python script,
+  HexStrike, pentagi's browser), a command that ran only in a script the check can't read as it was
+  then (one in another language, like Python, or a shell script changed after that run, unless a
+  heredoc wrote the text that ran), a command that ran behind a wrapper the check doesn't drop
+  (`torsocks`, `xargs`) and that the report shows without it, and one the report shows by a name of its
+  program the check doesn't pair with the one that ran (`python3` for `python`, impacket's script by its
+  path: `python3 .../examples/secretsdump.py`). A value split across lines, or written with Markdown
+  escapes, isn't found. Logs cut to their size limits can hide where a value came from (`SUMMARY.md`
+  says when they were cut).
+- **Weights are trusted on first use** until pinned: a catalog model without a pin gets whatever its
+  tag serves on its first install. Every model of the 48 GB reference build and the embedding model
+  have one (`models/README.md` lists them). The first install records each alias's manifest digest; a
+  later change fails the next install and the audit. Pin the others with
+  `scripts/plan.py pin-weights --write` on a Mac where they work.
 - **Another account on the Mac** could listen on 127.0.0.1:8443 while pentagi is down and receive the
   pentagi API token from secops-flow or the MCP bridge, which don't pin pentagi's self-signed
   certificate. secstack assumes a single-user Mac.

@@ -20,7 +20,7 @@ mk(){ # mk owner name ; builds $T/up/owner/name.git with 2 commits, prints both 
   git -C "$w" init -q -b main
   case "$name" in
     pentagi) echo "upstream example" > "$w/example.ollama.provider.yml"
-             printf 'OLLAMA_SERVER_URL=\nOLLAMA_SERVER_MODEL=\nOLLAMA_SERVER_CONFIG_PATH=\nEMBEDDING_URL=\nEMBEDDING_MODEL=\nCOOKIE_SIGNING_SALT=\nPENTAGI_POSTGRES_PASSWORD=\nPENTAGI_IMAGE=vxcontrol/pentagi:latest\nPGVECTOR_IMAGE=vxcontrol/pgvector:latest\nSCRAPER_IMAGE=vxcontrol/scraper:latest\nDOCKER_IMAGE_SELECTION_MODE=\nDOCKER_DEFAULT_IMAGE_FOR_PENTEST=\nLOCAL_SCRAPER_USERNAME=\nLOCAL_SCRAPER_PASSWORD=\nSCRAPER_PRIVATE_URL=\n' > "$w/.env.example" ;;
+             printf 'OLLAMA_SERVER_URL=\nOLLAMA_SERVER_MODEL=\nOLLAMA_SERVER_CONFIG_PATH=\nEMBEDDING_URL=\nEMBEDDING_MODEL=\nCOOKIE_SIGNING_SALT=\nPENTAGI_POSTGRES_PASSWORD=\nPENTAGI_IMAGE=vxcontrol/pentagi:latest\nPGVECTOR_IMAGE=vxcontrol/pgvector:latest\nSCRAPER_IMAGE=vxcontrol/scraper:latest\nDOCKER_IMAGE_SELECTION_MODE=\nDOCKER_DEFAULT_IMAGE=\nDOCKER_DEFAULT_IMAGE_FOR_PENTEST=\nLOCAL_SCRAPER_USERNAME=\nLOCAL_SCRAPER_PASSWORD=\nSCRAPER_PRIVATE_URL=\n' > "$w/.env.example" ;;
     ARTEX) printf 'POSTGRES_PASSWORD=\nARTEX_SECRET_KEY=\nARTEX_LLM_MODEL=\nARTEX_LLM_PROVIDER=\n' > "$w/.env.example" ;;
     kali-mcp) printf 'mcp>=1.0.0\npydantic>=2.5.3\nfastapi>=0.104.1\nuvicorn==0.24.0\npyyaml==6.0.1' > "$w/requirements.txt" ;;
     *) echo "$name" > "$w/README" ;;
@@ -76,6 +76,10 @@ grep -q '^PENTAGI_OLLAMA_SERVER_CONFIG_PATH=./secstack.ollama.provider.yml$' "$G
 grep -q '^DOCKER_IMAGE_SELECTION_MODE=fixed$' "$GH/pentagi/.env" && ok "image selection fixed" || bad "image selection"
 grep -q '^DOCKER_INSIDE=false$' "$GH/pentagi/.env" && ok "terminals get no Docker socket" || bad "DOCKER_INSIDE not false"
 grep -q '^DOCKER_DEFAULT_IMAGE_FOR_PENTEST=vxcontrol/kali-linux@sha256:' "$GH/pentagi/.env" && ok "kali image pinned" || bad "kali image"
+kali="$(grep '^KALI_PENTEST_IMAGE=' "$T/repo/upstream/images.lock" | cut -d= -f2- || true)"
+[ -n "$kali" ] && [ "$(envget DOCKER_DEFAULT_IMAGE "$GH/pentagi/.env")" = "$kali" ] \
+  && [ "$(envget DOCKER_DEFAULT_IMAGE_FOR_PENTEST "$GH/pentagi/.env")" = "$kali" ] \
+  && ok "pentagi's fallback image is the same pinned Kali image (not debian:latest)" || bad "DOCKER_DEFAULT_IMAGE"
 grep -q '^ARTEX_LLM_MODEL=qwen3.6-35b-a3b-abliterated$' "$GH/ARTEX/.env" && ok "artex model rendered" || bad "artex model"
 [ "$(envget DOCKER_NET_ADMIN "$GH/pentagi/.env")" = false ] && ok "terminals get no NET_ADMIN" || bad "DOCKER_NET_ADMIN not false"
 [ "$(envget DOCKER_PUBLIC_IP "$GH/pentagi/.env")" = 127.0.0.2 ] && ok "flow ports published on 127.0.0.2" || bad "DOCKER_PUBLIC_IP not 127.0.0.2"

@@ -508,6 +508,14 @@ class TestRealCatalog(unittest.TestCase):
         roles = plan.assign_roles(rec)
         self.assertEqual(roles["chat"]["provider"], "local-qwen36-moe")
 
+    def test_reference_build_and_embedding_model_are_pinned(self):
+        # The 48 GB reference build was benchmarked with exactly these weights: every model it installs is
+        # checked against a pin (its GGUF's sha256 or weights_sha256), never trusted on first use.
+        rec = plan.recommend(plan.compute_plan(mac(48, cpus=18, disk=600)), self.cat)
+        for x in rec + [plan.embed_model(self.cat)]:
+            with self.subTest(x["id"]):
+                self.assertRegex(plan.weights_digest(x) or "", r"\A[0-9a-f]{64}\Z")
+
     def test_every_tier_gets_a_valid_tool_model(self):
         for ram in TIERS:
             p = plan.compute_plan(mac(ram, disk=800))

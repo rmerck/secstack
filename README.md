@@ -63,14 +63,23 @@ secstack lab up [--ui] | down | reset [--ui]
                                    (--ui: also on 127.0.0.2:8081/8082)
 secstack scope show | add CIDR [note] | rm CIDR | apply | strict | install | test | off
 secstack report FLOW [--expect vendor[,product]] [--no-render]
-                                   evidence, screenshots, NVD check of the CVE IDs (first 100)
+                                   evidence, screenshots, NVD check of the CVE IDs (first 100), and the
+                                   claims check: the report's tokens, hashes, credentials, file names and
+                                   commands looked up in the logs
 secstack watch FLOW [--down] | watch stop [FLOW]  notify on finish or stall, report automatically
                                    (and stop a flow going in circles on one subtask)
 secstack verify-cve FILE... [--expect vendor[,product]]
+secstack check-claims REPORT_FOLDER [--stdout]    the claims check again, offline, on a saved report
 secstack providers [--create-only] [--prune]      sync the plan's pentagi providers (pentagi running)
 secstack templates [--create-only]                sync flow templates (pentagi running); pentagi
                                                   refuses API tokens here: add them in its UI
-secstack plan | status | audit | models | bench
+secstack memory [status] | export [--kind K] | clear [--kind K] [--yes]
+                                   what pentagi remembers across flows; export saves it as JSON Lines in
+                                   $SECOPS/reports; clear exports, asks, then deletes it (pentagi running)
+secstack plan | status | audit | models
+secstack bench [MODEL ...]         speed, tool calls, JSON and refusals, one model loaded at a time
+                                   (default: the plan's); "hard" scores the 6 of the 9 tool cases meant
+                                   to tell models apart, and failed cases print why
 secstack stop                      stop flow watchers, frameworks, hexstrike and lab; keep Docker + Ollama
 secstack down                      stop everything, release Docker VM memory
 ```
@@ -85,6 +94,32 @@ While pentagi runs, a restart guard runs in the background (log: `$SECOPS/logs/r
 it clears the restart policy pentagi gives each new Kali terminal, so none comes back with Docker before
 the scope firewall. `secstack pentagi` starts it; it stops with pentagi (`stop`, `down`, `artex`) and
 ends by itself when Docker stops.
+
+A report folder's SUMMARY.md opens with two checks of what the agent wrote. The CVE check looks its CVE
+IDs up in NVD. The claims check looks up each value the report cites (JWTs, hashes, session cookies, API
+keys, credentials, flags) in the flow's logs: only a value a command printed before the agent wrote it,
+or one the task gave, counts as backed; output that only shows the agent's own text back (its REPORT.md
+under `cat`, a copy of it, a script it wrote) and pentagi's summaries of long output don't count. File
+names the report lists in code in a table or a list (`backup.zip`) are looked up the same way, and a
+file the agent made itself counts as backed too, unless its commands fetched that name from the target,
+or tried to. The rest is flagged: values the agent typed before any output showed them, wrote only
+itself, found only in search results or that no log has, a password no output showed with its user,
+values that look like stand-ins (a JWT signed `SIGNATURE`, `xxxx`, `<token>`) or that were too many,
+too long or too late to check, file names no output showed, and commands of known tools (the Kali and
+HexStrike tools, clients like `curl` and `ssh`, interpreters) in the report's code blocks that never
+ran, in the terminal or in a shell script the agent wrote (as the script was when it ran), and that no
+`curl` or `wget` command that ran sent to the target (a payload). A weak password like `changeme` is a
+stand-in only when neither a command's output nor the task shows it. claims-check.md in the folder lists
+the log rows behind every verdict. A check that fails, or runs past 5 minutes and is stopped, is a note
+in SUMMARY.md and in the watcher's notification; `secstack check-claims` runs it again.
+
+pentagi remembers across flows: the guides, answers and code its agents save are offered to every later
+flow (a flow's tool output, kind `memory`, only to that flow). Before comparing models on the lab (the
+Lab benchmark template), start each run from the same state: `secstack memory clear`, then
+`secstack lab reset`. `clear` takes guide, answer and code (`--kind` replaces that set and repeats:
+`--kind memory` takes only the flows' tool output, `--kind all` every kind), exports them first to
+`$SECOPS/reports/memory-<time>-<random>`, asks unless `--yes`, and refuses while a flow runs or
+`secstack watch` watches one. What you added in pentagi's Knowledge page stays.
 
 ## Layout
 
@@ -123,16 +158,22 @@ rendered once with fresh random secrets; `./setup.sh --only upstream` later rewr
 keys (model names after a re-plan, security settings) and keeps the secrets. A weak existing secret stops
 that step, except pentagi's scraper login, which is simply renewed.
 
-**Pinned:** upstream commits (vetted and checked with `git fsck` on every run), `hexstrike-kali`'s base
-images, the host MCP venv (hashes), Hugging Face downloads (commit + sha256), the lab, SearXNG, Kali and
-alpine images (digests). **Floats until you pin it on a working Mac:** the pentagi, pgvector and scraper
-images (`scripts/pin-images.sh`) and Ollama hub models (`scripts/plan.py pin-weights --write`).
-**Floats by design:** what the local image builds fetch at build time. For `hexstrike-kali`: Kali
-packages, Go tools at `@latest` and its pip packages. For `kali-tools-mcp-server`, built from kali-mcp's
+**Pinned:** upstream commits (vetted and checked with `git fsck` on every run), the images secstack and
+pentagi run from `upstream/images.lock` (pentagi, pgvector, scraper, the lab, SearXNG, Kali and alpine, by
+digest; pentagi's fallback image is that Kali image too), `hexstrike-kali`'s base images (digests) and Go
+tools (exact releases, checked against Go's checksum database), the host MCP venv (hashes), Hugging Face
+downloads (commit + sha256), and the weights of catalog models with a pin, which every model of the 48 GB
+reference build and the embedding model have ([models/README.md](models/README.md)). **Floats until you
+pin it on a working Mac:** the weights of Ollama hub models without a pin, trusted on first use until
+then (`scripts/plan.py pin-weights --write`). **Floats by design:** ARTEX's Postgres
+(`postgres:16-alpine`, a tag in ARTEX's compose file), and what the local image builds fetch at build
+time. For ARTEX: its base images and Dockerfile frontend (tags), Debian packages, the dependencies of its
+version-pinned bbot and Playwright packages, and the tools bbot installs for its modules. For
+`hexstrike-kali`: Kali packages and its pip packages. For `kali-tools-mcp-server`, built from kali-mcp's
 own Dockerfile at the pinned commit: its `python:3.11-slim` base (a tag, no digest), `git` from apt, pip
 packages without hashes (most by version range), and the kali-tools docs it serves, cloned from GitLab
-at HEAD. Also ARTEX's own dependencies. The 5ire clone is only cloned, pinned and vetted (nothing uses
-it); the 5ire app is the DMG you installed. See [docs/REBUILD.md](docs/REBUILD.md).
+at HEAD. The 5ire clone is only cloned, pinned and vetted (nothing uses it); the 5ire app is the DMG you
+installed. See [docs/REBUILD.md](docs/REBUILD.md).
 
 **The scope firewall covers** pentest-net (pentagi's Kali terminals) and hexstrike-net (HexStrike
 alone): their containers open connections only to the lab and `scope.cidrs`, not to each other and not
@@ -142,7 +183,7 @@ so data can leave in DNS queries. pentagi's browser tool goes through its scrape
 LAN and private addresses outside `scope.cidrs`. Run every framework only against targets you are
 authorized to test.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) lists the known limits (terminals on pentest-net can spoof each other and the lab,
-floating build inputs, the HexStrike token in its container's memory, and more).
+floating inputs, the HexStrike token in its container's memory, and more).
 
 ## Never commit
 

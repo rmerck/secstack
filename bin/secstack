@@ -936,13 +936,15 @@ searxng_stop(){ docker ps --format '{{.Names}}' 2>/dev/null | grep -x searxng >/
 # Compose runs only the pinned files, named explicitly: an untracked compose.yaml or compose.override.yml, or
 # COMPOSE_FILE in the environment or a .env, can't swap the stack. pentagi also runs without the .env keys
 # the audit checks in its environment, so a shell export can't override what the audit read.
+PENTAGI_CHECKED_KEYS="DOCKER_INSIDE DOCKER_NET_ADMIN DOCKER_NETWORK DOCKER_IMAGE_SELECTION_MODE
+  DOCKER_DEFAULT_IMAGE_FOR_PENTEST DOCKER_DEFAULT_IMAGE PENTAGI_LISTEN_IP DOCKER_PUBLIC_IP"
 artex_compose(){ (cd "$GH/ARTEX" && docker compose -f docker-compose.yml "$@"); }
 pentagi_compose(){
-  local ov=""
+  local ov="" drop="" k
   [ -f "$GH/pentagi/docker-compose.override.yml" ] && ov="-f docker-compose.override.yml"
+  for k in $PENTAGI_CHECKED_KEYS; do drop="$drop -u $k"; done
   # shellcheck disable=SC2086
-  (cd "$GH/pentagi" && env -u DOCKER_INSIDE -u DOCKER_NET_ADMIN -u DOCKER_NETWORK -u DOCKER_IMAGE_SELECTION_MODE \
-    -u PENTAGI_LISTEN_IP -u DOCKER_PUBLIC_IP docker compose -f docker-compose.yml $ov "$@")
+  (cd "$GH/pentagi" && env $drop docker compose -f docker-compose.yml $ov "$@")
 }
 # pentagi publishes two ports per flow from its Kali terminals on DOCKER_PUBLIC_IP. Ollama trusts any page on
 # http://127.0.0.1:*, and root in a terminal can serve one there, so they go on 127.0.0.2 (an lo0 alias).
@@ -950,9 +952,15 @@ PENTAGI_PUBLIC_IP=127.0.0.2
 # pentagi_env_check: "OK ..." or "BAD ..." for each security setting in pentagi's .env, read the way docker
 # compose reads it (scripts/render-env.py --get: export prefixes, spacing, KEY: value, the last one wins).
 pentagi_env_check(){
-  local f="$GH/pentagi/.env" k v
+  local f="$GH/pentagi/.env" k v kali
   [ -f "$f" ] || { echo "BAD $f is missing (./setup.sh --only upstream)"; return 0; }
-  for k in DOCKER_INSIDE DOCKER_NET_ADMIN DOCKER_NETWORK DOCKER_IMAGE_SELECTION_MODE PENTAGI_LISTEN_IP DOCKER_PUBLIC_IP; do
+  # Every terminal runs DOCKER_DEFAULT_IMAGE_FOR_PENTEST; when pentagi can't pull it or create the container, it
+  # uses DOCKER_DEFAULT_IMAGE (debian:latest when empty). Both must be the lock's Kali image.
+  kali=$(img KALI_PENTEST_IMAGE "")
+  # ./setup.sh --only upstream renders the .env from this lock and fails without that image: put the tracked lock back.
+  [ -n "$kali" ] || echo "BAD $IMAGES_LOCK has no valid KALI_PENTEST_IMAGE, so the image pentagi's terminals run can't be checked (restore it: git -C $REPO_DIR checkout -- upstream/images.lock)"
+  for k in $PENTAGI_CHECKED_KEYS; do
+    case "$k" in DOCKER_DEFAULT_IMAGE*) [ -n "$kali" ] || continue ;; esac
     if ! v=$(python3 "$REPO_DIR/scripts/render-env.py" --get "$k" --file "$f" 2>/dev/null); then
       echo "BAD couldn't read $k from $f (scripts/render-env.py --get)"; continue
     fi
@@ -963,8 +971,12 @@ pentagi_env_check(){
       DOCKER_NET_ADMIN=*) echo "BAD pentagi .env DOCKER_NET_ADMIN is not false: its terminals get NET_ADMIN (./setup.sh --only upstream)" ;;
       "DOCKER_NETWORK=$PENTEST_NET") echo "OK pentagi spawns Kali terminals on $PENTEST_NET" ;;
       DOCKER_NETWORK=*) echo "BAD pentagi .env DOCKER_NETWORK is not $PENTEST_NET" ;;
-      DOCKER_IMAGE_SELECTION_MODE=fixed) echo "OK pentagi uses the pinned Kali image only" ;;
+      DOCKER_IMAGE_SELECTION_MODE=fixed) echo "OK pentagi's agents can't pick their terminal's image" ;;
       DOCKER_IMAGE_SELECTION_MODE=*) echo "BAD pentagi .env DOCKER_IMAGE_SELECTION_MODE is not fixed" ;;
+      "DOCKER_DEFAULT_IMAGE_FOR_PENTEST=$kali") echo "OK pentagi's terminals run the Kali image in upstream/images.lock" ;;
+      DOCKER_DEFAULT_IMAGE_FOR_PENTEST=*) echo "BAD pentagi .env DOCKER_DEFAULT_IMAGE_FOR_PENTEST is not the Kali image in upstream/images.lock: its terminals would run another image (./setup.sh --only upstream)" ;;
+      "DOCKER_DEFAULT_IMAGE=$kali") echo "OK pentagi has no other image to fall back to" ;;
+      DOCKER_DEFAULT_IMAGE=*) echo "BAD pentagi .env DOCKER_DEFAULT_IMAGE is not the Kali image in upstream/images.lock: when pentagi can't pull that image or create a terminal from it, it would use another one, debian:latest when this is empty (./setup.sh --only upstream)" ;;
       PENTAGI_LISTEN_IP=127.0.0.1) echo "OK pentagi listens on 127.0.0.1" ;;
       PENTAGI_LISTEN_IP=*) echo "BAD pentagi .env PENTAGI_LISTEN_IP is not 127.0.0.1" ;;
       "DOCKER_PUBLIC_IP=$PENTAGI_PUBLIC_IP") echo "OK pentagi publishes its terminals' ports on $PENTAGI_PUBLIC_IP only" ;;
@@ -975,11 +987,16 @@ pentagi_env_check(){
 # pentagi_ready: what `secstack pentagi` checks before it changes anything (ARTEX is stopped after this): a safe
 # .env, the override that keeps pentagi from restarting with Docker, and the 127.0.0.2 alias for terminal ports.
 pentagi_ready(){
-  local p
+  local p l env=""
   p=$(pentagi_env_check | sed -n 's/^BAD //p')
   if [ -n "$p" ]; then
-    printf '%s\n' "$p" | while IFS= read -r l; do c_err "$l"; done
-    c_err "refusing to start pentagi; fix $GH/pentagi/.env (./setup.sh --only upstream re-applies secstack's settings)"
+    while IFS= read -r l; do
+      c_err "$l"
+      case "$l" in "$IMAGES_LOCK "*) ;; *) env=1 ;; esac   # the lock's line names its own fix
+    done <<< "$p"
+    if [ -n "$env" ]; then
+      c_err "refusing to start pentagi; fix $GH/pentagi/.env (./setup.sh --only upstream re-applies secstack's settings)"
+    else c_err "refusing to start pentagi; fix what is listed above"; fi
     return 1
   fi
   # Byte for byte the override secstack ships (as bootstrap installs it): any other file there may not keep
@@ -1576,10 +1593,16 @@ secstack v10: offensive-security workstation control (local abliterated models o
   secstack report FLOW [--expect vendor[,product]] [--no-render]
                                 export evidence and screenshots (saved pages drawn offline)
                                 + NVD check of the CVE IDs (first 100)
+                                + claims check: the report's tokens, hashes, credentials, file
+                                names (listed in code) and commands looked up in the flow's logs
+                                (SUMMARY.md, claims-check.md)
   secstack watch FLOW [--down]  background watcher: notify on finish/stall, auto-report;
                                 stops a flow stuck in a loop (--loop M, --loop-cap M, --loop-alert-only)
   secstack watch stop [FLOW]
   secstack verify-cve FILE... [--expect vendor[,product]]
+  secstack check-claims REPORT_FOLDER [--stdout]
+                                the claims check again, offline, on a saved report (its path or its
+                                name in reports/): rewrites its claims-check.md, or prints it
   secstack templates [--create-only]
                                 sync configs/flow-templates/*.md into pentagi (pentagi running);
                                 pentagi refuses API tokens here: add them in its UI (Templates)
@@ -1587,10 +1610,22 @@ secstack v10: offensive-security workstation control (local abliterated models o
                                 sync the plan's pentagi providers (pentagi running);
                                 plain = also update existing ones (backup to logs/ first);
                                 --prune = remove dropped ones
+  secstack memory [status]      what pentagi remembers across flows (pentagi running): rows per kind
+                                (guide, answer, code: every flow searches them; memory: per flow),
+                                what runs now
+  secstack memory export [--kind K]
+                                save it as JSON Lines in \$SECOPS/reports/memory-<time>-<random>
+                                (K: guide|answer|code|memory|all, repeatable; default all)
+  secstack memory clear [--kind K] [--yes]
+                                export, ask, then delete the exported rows (default guide, answer,
+                                code; --kind replaces that set); refuses while a flow runs.
+                                Before comparing models on pentagi flows (the Lab benchmark
+                                template; bench doesn't need it): memory clear, then lab reset
  models / inference
   secstack models               installed models + storage vs ${MODEL_BUDGET_GB} GB budget
   secstack bench [MODEL ...]    speed / tool-call / JSON / refusal benchmark
-                                (default: the plan's models)
+                                (default: the plan's models); "hard": the 6 of the 9 tool
+                                cases meant to tell models apart; failed cases print why
   secstack llm start|stop       Ollama (chat :11434, embeddings :11435): loopback only,
                                 planned settings, no website access (OLLAMA_ORIGINS cleared)
  misc
@@ -1635,8 +1670,10 @@ case "${1:-}" in
   report)  shift; flow_py report "$@" ;;
   watch)   shift; if [ "${1:-}" = stop ]; then shift; watch_stop "${1:-}"; else watch_start "$@"; fi ;;
   verify-cve) shift; flow_py verify-cve "$@" ;;
+  check-claims) shift; flow_py check-claims "$@" ;;
   templates) shift; flow_py template-sync "$@" ;;
   providers) shift; flow_py providers-sync "$@" ;;
+  memory)  shift; flow_py memory "$@" ;;   # status | export | clear: checks and SQL live in secops-flow.py
   models)  models ;;
   bench)   shift; OLLAMA_HOST=127.0.0.1:11434 "$SECOPS/bin/bench-run.sh" "$@" ;;   # its ollama CLI calls: this Mac's
   llm)     case "${2:-}" in start) llm_start;; stop) llm_stop;; *) usage; exit 1;; esac ;;

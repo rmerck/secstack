@@ -42,8 +42,17 @@ fits, and lets you change the pick.
 Estimates are deliberately conservative. Ollama sizes the KV cache as `num_ctx x OLLAMA_NUM_PARALLEL`,
 and if a model still doesn't fit the GPU limit it offloads layers to the CPU (slower, not a crash):
 `ollama ps` shows the CPU/GPU split. After install, `secstack bench` measures real speed, tool calling
-and refusals. Recent Ollama releases run some architectures on their MLX engine on Apple Silicon; check
-`ollama ps` after the first load to confirm the context and memory you expect.
+(9 cases; `hard` scores the 6 meant to tell tool-calling models apart, see
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#benchmark)) and refusals. Whether a model's reports stick
+to what its tools printed shows only in real flows: the claims check in `secstack report` flags the
+tokens, hashes and credentials a report cites, and the file names it lists in code (but for the agent's
+own files), that no command printed, and the commands it shows that never ran. Recent Ollama releases
+run some architectures on their MLX engine on Apple Silicon; check `ollama ps` after the first load to
+confirm the context and memory you expect.
+
+To compare models on pentagi flows (the Lab benchmark template), run `secstack memory clear`, then
+`secstack lab reset`, before each run: pentagi offers every flow the guides, answers and code earlier
+flows saved, and the lab keeps what the last run changed.
 
 ## Catalog fields
 
@@ -61,7 +70,7 @@ and refusals. Recent Ollama releases run some architectures on their MLX engine 
 | `reasoning_off` | Optional; `false` for models whose thinking can't be disabled (gpt-oss). pentagi then gets `effort: low` instead of `mode: off` |
 | `weights_sha256` | Optional weights pin (set by `plan.py pin-weights --write`, the embedding model's too); checked on every install |
 | `family`, `name`, `notes` | Family (the recommender pairs the alt with another family), display name, short notes |
-| `verified` | Benchmark result on real hardware, when one exists |
+| `verified` | Benchmark result on real hardware, when one exists (`tools N/3`: from before the hard tool cases) |
 
 `scripts/plan.py` validates the catalog on every run: at most 15 entries, unique ids/aliases/providers,
 strict name patterns (no option-like or path-like values, no name Ollama reads as a blob digest), and
@@ -99,7 +108,13 @@ catalog is refused.
   rebuilds it from the source, still under the same checks. The embedding model is pulled in place, so
   the installed copy is kept under a temporary name and put back if the new pull fails a check. A copy
   an earlier run left under that name is never overwritten: rather than pull again, the install stops
-  and says how to put it back (`ollama cp`) or remove it (`ollama rm`).
+  and says how to put it back (`ollama cp`) or remove it (`ollama rm`). The catalog pins every model of
+  the 48 GB reference build (Qwen3.6 35B by its GGUF's sha256, Qwen3.8 27B and Gemma-4 26B) and the
+  embedding model, and a test keeps them pinned; add any entry you pin to this list. An entry without a
+  pin is trusted on first use until someone pins it. Compare weights with `pin-weights`, not by eye:
+  `ollama list` and ollama.com show the manifest's digest, which differs from the source's for every
+  alias secstack builds (it adds its own parameters), and a model with a projector, like Qwen3.8 27B,
+  has a fingerprint that is neither layer's digest.
 - Treat third-party abliterated weights as untrusted input: they run only inside Ollama on loopback,
   and tool calls go through MCP servers that ask for approval.
 

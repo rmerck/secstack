@@ -109,6 +109,10 @@ Every catalog model already installed is credited toward the budget, but models 
 must fit the free disk ([ARCHITECTURE.md](ARCHITECTURE.md#hardware-plan) has the rule). Remove models you dropped with
 `ollama rm <alias>`, and pick the new primary in 5ire if it changed.
 
+To compare the new pick with the old one on the lab, start each run from the same state:
+`secstack memory clear` (pentagi offers every flow the guides, answers and code earlier flows saved; it
+exports them first), then `secstack lab reset`.
+
 ## Upgrading an install made by an earlier secstack
 
 ```bash
@@ -159,8 +163,9 @@ secstack audit                   # 0 passed, 1 issues, 2 something wasn't checke
   MCP clients pick up the new token without a reconnect.
 - The lab now sits on both networks: the next `secstack lab up` recreates it, losing its data.
 - `secstack pentagi` refuses until the `loopback` step has put 127.0.0.2 on lo0 and `upstream` has set
-  `DOCKER_PUBLIC_IP=127.0.0.2` in pentagi's `.env`. If it stops Ollama and names an Ollama.app setting,
-  change that setting and run `secstack pentagi` again.
+  `DOCKER_PUBLIC_IP=127.0.0.2` and `DOCKER_DEFAULT_IMAGE` (the Kali image, so pentagi has no
+  `debian:latest` to fall back to) in pentagi's `.env`. If it stops Ollama and names an Ollama.app
+  setting, change that setting and run `secstack pentagi` again.
 - Claude Desktop: `claude off` and `claude on` replace an old HexStrike entry (one that runs
   `hexstrike_mcp.py` directly) with the one that goes through `mcp/hexstrike-client`; restart Claude after.
   Skip them if the entries are off: `claude on` would turn them on.
@@ -175,13 +180,17 @@ secstack audit                   # 0 passed, 1 issues, 2 something wasn't checke
   `./setup.sh --only models` (it verifies the installed models and records them).
 - `~/GitHub/.sec-ops/hexstrike-data` is no longer mounted; move out anything you saved there. Folders
   `install.sh --force` replaced are kept as `*.pre-repo-<time>`; delete them once everything works.
+- Reports made by an earlier version have no claims check. `secstack check-claims <report folder>`
+  writes one into the folder as `claims-check.md`, offline, from the logs and `REPORT.md` it already
+  holds (its `SUMMARY.md` stays as it was).
 
 ## Pinning (run on a Mac where everything works, then commit)
 
 | What | Command | Effect |
 |---|---|---|
 | Runtime images | `scripts/pin-images.sh --check`, then `scripts/pin-images.sh` | Replaces tag entries in `upstream/images.lock` with the digests of the images this Mac has (an image without exactly one registry digest keeps its tag, with the reason) |
-| Ollama hub weights | `scripts/plan.py pin-weights`, then `--write` | Adds `weights_sha256` to catalog entries (the embedding model too) whose installed alias holds exactly the weights its source serves; other Macs then refuse different weights |
+| Ollama hub weights | `scripts/plan.py pin-weights`, then `--write` | Adds `weights_sha256` to catalog entries (the embedding model too) whose installed alias holds exactly the weights its source serves; other Macs then refuse different weights. For a chat model, `ollama pull` its source first: the alias is compared with it. Not the embedding model: its alias is its source, and a pull by hand would replace it unchecked. `models/README.md` lists what is pinned |
+| Go tools in `hexstrike-kali` | Change the `@vX.Y.Z` in `configs/hexstrike-kali/Dockerfile`, `./setup.sh --only images`, then `secstack mcp off && secstack mcp on` | `go install` builds that exact release, and Go checks it and its dependencies against its checksum database. Take a newer tag from `https://proxy.golang.org/<module>/@v/list` (modules `github.com/lc/gau/v2` and `github.com/tomnomnom/waybackurls`) and read what changed since the current one, `go.mod` included (`https://github.com/<owner>/<repo>/compare/<old>...<new>`), before you change it. A running HexStrike keeps its old image until `mcp off` and `mcp on`; re-test after |
 | Chat templates | `scripts/export-modelfiles.sh` | Saves the Modelfile of each model in the plan to `models/exported/`, rewritten in a normal form (template, RENDERER/PARSER, stop tokens; no `FROM`, `CAPABILITY` or local paths). Read `SYSTEM`/`MESSAGE` lines before committing. |
 | Upstream projects | `scripts/bootstrap-upstream.sh --latest` | Fetches the lock URL's HEAD (into `FETCH_HEAD` only) and reports what it has past each pin; changes nothing. To move a pin: review the commits, put the full hash in `upstream/repos.lock`, re-run without `--latest`, re-test. |
 
@@ -200,5 +209,6 @@ commit (the hooks scan what is staged and pushed).
 | Host MCP venv | `$SECOPS/venv` | `./setup.sh --only upstream` |
 | Provider/template backups | `$SECOPS/logs/pentagi-*-backup-*.json` | Written before every sync that changes something |
 | Flow history, ARTEX projects | Docker volumes | Back up the pentagi/ARTEX volumes if you need them |
+| pentagi's memory (what agents saved, what you added in its Knowledge page) | pgvector's Docker volume, with the flow history | Back up that volume to keep it; agents fill it again. `secstack memory export` saves a readable copy (JSON Lines in `$SECOPS/reports/`, no embeddings), which can't be loaded back |
 | Reports and evidence | `$SECOPS/reports/` | Copy to encrypted storage; never into git |
 | Model weights | Ollama's models folder (`OLLAMA_MODELS`, default `~/.ollama/models`) | `./setup.sh --only models` |

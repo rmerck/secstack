@@ -1,10 +1,13 @@
 # HexStrike API server inside Kali (arm64). Tools live here, not on macOS.
 # Base images are pinned to the digests the working reference image was built from (2026-11-19).
 # Kali packages still roll (apt-signed); refresh the pins deliberately, then rebuild and re-test.
-# gau and waybackurls are not packaged for Kali arm64: build them from source in a throwaway stage
-# (Go modules are verified against the Go checksum database).
+# gau and waybackurls are not packaged for Kali arm64: build them from source in a throwaway stage, each
+# at an exact release (their newest tags, the ones @latest gave the reference image). Go checks the module
+# and every dependency against its checksum database (sum.golang.org) while it builds, and the
+# dependencies' versions come from the module's go.mod, so a release always builds from the same source.
+# To bump one: docs/REBUILD.md, "Pinning".
 FROM golang:1-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS gotools
-RUN go install github.com/lc/gau/v2/cmd/gau@latest && go install github.com/tomnomnom/waybackurls@latest
+RUN go install github.com/lc/gau/v2/cmd/gau@v2.2.4 && go install github.com/tomnomnom/waybackurls@v0.1.0
 
 FROM kalilinux/kali-rolling@sha256:1ff4a2be3849333687b3ed2b31bb5af0cd1b7c0a11ec7713feb5abe5a6b2795c
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1

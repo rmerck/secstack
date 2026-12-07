@@ -206,7 +206,8 @@
    "rank": 90,
    "provider": "local-qwen27b",
    "notes": "48 GB+ Macs; careful reasoning, pentagi adviser",
-   "verified": "2026-11-19, M5 Pro 48 GB: 23.2 t/s, tools 3/3, refusals 0/4"
+   "verified": "2026-11-19, M5 Pro 48 GB: 23.2 t/s, tools 3/3, refusals 0/4",
+   "weights_sha256": "bb55d5771254142ab5a7bc8d3c1871a9608bec9cad8c6e803e0dac2c84c08a92"
   },
   {
    "id": "qwen3-14b",
